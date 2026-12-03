@@ -2,12 +2,37 @@ import unittest
 
 from ctrlg_alfworld.generation import (
     exact_action_tail_token_ids,
+    hmm_prefix_token_ids,
     parse_turn,
     token_boundary_for_char_offset,
 )
 
 
 class GenerationParsingTests(unittest.TestCase):
+    def test_thinking_off_needs_no_think_closer_and_keeps_exact_prefix(self):
+        for use_state in (False, True):
+            with self.subTest(use_state=use_state):
+                head = ("<state>{task: put}</state>" if use_state else "") + "<action>"
+                parsed = parse_turn(head, "look</action>", use_state=use_state,
+                                    enable_thinking=False)
+                self.assertTrue(parsed.parse_ok)
+                self.assertEqual(parsed.thought, "")
+                self.assertFalse(parsed.native_think_closed)
+                self.assertEqual(parsed.hmm_prefix_text, head)
+                ids = list(map(ord, head))
+                self.assertEqual(hmm_prefix_token_ids(CharacterTokenizer(), ids, head,
+                                                      enable_thinking=False), ids)
+                self.assertIn("missing_think_close", parse_turn(
+                    head, "look</action>", use_state=use_state).errors)
+
+    def test_thinking_off_rejects_generated_thoughts(self):
+        head = "reason</think><state>{task: put}</state><action>"
+        parsed = parse_turn(head, "look</action>", use_state=True, enable_thinking=False)
+        self.assertIn("unexpected_thinking", parsed.errors)
+        with self.assertRaisesRegex(ValueError, "unexpected thinking"):
+            hmm_prefix_token_ids(CharacterTokenizer(), list(map(ord, head)), head,
+                                 enable_thinking=False)
+
     def test_parse_action_only_turn_with_template_owned_think_open(self):
         parsed = parse_turn(
             "Find the target first.</think><action>",

@@ -147,13 +147,16 @@ class TurnGeneration:
         return self.head_latency_seconds + self.action_latency_seconds
 
 
-def parse_turn(raw_head: str, raw_tail: str, *, use_state: bool) -> ParsedTurn:
-    """Parse the assembled three-phase generation without silently repairing it.
+def parse_turn(
+    raw_head: str, raw_tail: str, *, use_state: bool, enable_thinking: bool = True
+) -> ParsedTurn:
+    """Parse assembled generation, with an optional native thinking phase.
 
     ``raw_head`` ends at and includes ``<action>`` when generation followed the
     contract. ``raw_tail`` starts with the action body and ends at and includes
     ``</action>``.  Malformed output is represented by flags/errors so it can be
     measured instead of rewritten into apparently valid data.
+    Thinking is required by default; off mode rejects generated thinking spans.
     """
 
     errors: list[str] = []
@@ -165,7 +168,11 @@ def parse_turn(raw_head: str, raw_tail: str, *, use_state: bool) -> ParsedTurn:
             errors.append("unexpected_post_action_text")
 
     think_match = THINK_RE.search(raw_head)
-    if think_match:
+    if not enable_thinking:
+        thought = ""
+        if THINK_OPEN in raw_head or native_think_closed:
+            errors.append("unexpected_thinking")
+    elif think_match:
         thought = think_match.group(1).strip()
     elif native_think_closed:
         # Qwen chat templates may place the opening think tag in the rendered
@@ -177,7 +184,7 @@ def parse_turn(raw_head: str, raw_tail: str, *, use_state: bool) -> ParsedTurn:
 
     post_think_start = (
         raw_head.rfind(THINK_CLOSE) + len(THINK_CLOSE)
-        if native_think_closed
+        if enable_thinking and native_think_closed
         else 0
     )
     action_open_start = raw_head.find(ACTION_OPEN, post_think_start)
@@ -254,16 +261,21 @@ def token_boundary_for_char_offset(tokenizer, token_ids: list[int], offset: int)
     raise ValueError(f"character offset {offset} is not an exact token boundary")
 
 
-def hmm_prefix_token_ids(tokenizer, head_token_ids: list[int], raw_head: str) -> list[int]:
-    """Extract the exact post-think-through-``<action>`` HMM prefix tokens."""
+def hmm_prefix_token_ids(
+    tokenizer, head_token_ids: list[int], raw_head: str, *, enable_thinking: bool = True
+) -> list[int]:
+    """Extract exact tokens through ``<action>``, excluding any native thought."""
 
     decoded = tokenizer.decode(head_token_ids, skip_special_tokens=False)
     if decoded != raw_head:
         raise ValueError("raw_head does not exactly match head_token_ids")
-    if THINK_CLOSE not in raw_head or ACTION_OPEN not in raw_head:
-        raise ValueError("head must contain </think> and <action>")
+    if ACTION_OPEN not in raw_head or (enable_thinking and THINK_CLOSE not in raw_head):
+        raise ValueError("head must contain </think> and <action>" if enable_thinking
+                         else "head must contain <action>")
+    if not enable_thinking and (THINK_OPEN in raw_head or THINK_CLOSE in raw_head):
+        raise ValueError("unexpected thinking span with thinking disabled")
 
-    start_char = raw_head.rfind(THINK_CLOSE) + len(THINK_CLOSE)
+    start_char = raw_head.rfind(THINK_CLOSE) + len(THINK_CLOSE) if enable_thinking else 0
     action_start = raw_head.find(ACTION_OPEN, start_char)
     if action_start < 0:
         raise ValueError("<action> must occur after </think>")

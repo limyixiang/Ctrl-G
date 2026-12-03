@@ -104,6 +104,7 @@ class EpisodeRecord:
     num_steps: int
     task_description: str
     steps: list[StepRecord] = field(default_factory=list)
+    enable_thinking: bool = True
 
     def to_dict(self):
         return asdict(self)
@@ -135,6 +136,8 @@ def run_episode(
     success = False
 
     obs = initial_obs
+    cfg = getattr(backend, "cfg", None)
+    enable_thinking = getattr(cfg, "enable_thinking", True)
 
     # if verbose:
         # print(initial_obs)
@@ -148,9 +151,11 @@ def run_episode(
             current_observation=obs,
             obs_history=steps,
             use_state=condition.use_state,
+            enable_thinking=enable_thinking,
         )
 
-        prompt_text = render_prompt(backend.tokenizer, system_prompt, user_prompt)
+        prompt_text = render_prompt(backend.tokenizer, system_prompt, user_prompt,
+                                    enable_thinking=enable_thinking)
         prompt_tokens = len(
             backend.tokenizer.encode(prompt_text, add_special_tokens=False)
         )
@@ -158,7 +163,6 @@ def run_episode(
         if verbose and t == 0:
             print(user_prompt)
 
-        cfg = getattr(backend, "cfg", None)
         context = build_hmm_context(backend.tokenizer, task_description, initial_obs,
             obs, steps, k=getattr(cfg, "hmm_context_steps", 1),
             max_tokens=getattr(cfg, "max_hmm_context_tokens", 1024))
@@ -285,4 +289,5 @@ def run_episode(
         num_steps=len(records),
         task_description=task_description,
         steps=records,
+        enable_thinking=enable_thinking,
     )

@@ -83,6 +83,7 @@ class GenConfig:
     collection_max_attempts: int = 5
     hmm_context_steps: int = 1
     max_hmm_context_tokens: int = 1024
+    enable_thinking: bool = True
 
 
 class StructuredOutputMismatchError(RuntimeError):
@@ -161,6 +162,13 @@ class BaseBackend:
         temperature: float | None = None,
     ) -> GeneratedChunk:
         raise NotImplementedError
+
+    def _generate_thought(self, prompt_text: str, temperature=None) -> GeneratedChunk:
+        if not self.cfg.enable_thinking:
+            return GeneratedChunk("", (), True, False, 0.0)
+        return self._generate_until(
+            prompt_text, [THINK_CLOSE], self.cfg.max_thought_tokens, temperature
+        )
 
     def _assemble_head(
         self,
@@ -244,12 +252,7 @@ class BaseBackend:
         self, prompt_text: str, *, use_state: bool, greedy: bool
     ) -> HeadGeneration:
         temperature = None if greedy else self.cfg.rollout_temperature
-        thought = self._generate_until(
-            prompt_text,
-            [THINK_CLOSE],
-            self.cfg.max_thought_tokens,
-            temperature,
-        )
+        thought = self._generate_thought(prompt_text, temperature)
         thought_text = thought.text + (THINK_CLOSE if not thought.stop_found else "")
         state = None
         if use_state:
@@ -312,8 +315,10 @@ class BaseBackend:
     ) -> TurnGeneration:
         """Parse and retain the exact token spans from a head/tail pair."""
 
+        enable_thinking = getattr(getattr(self, "cfg", None), "enable_thinking", True)
         parsed = parse_turn(
-            head.chunk.text, tail.text, use_state=use_state
+            head.chunk.text, tail.text, use_state=use_state,
+            enable_thinking=enable_thinking,
         )
 
         try:
@@ -322,6 +327,7 @@ class BaseBackend:
                     self.tokenizer,
                     list(head.chunk.token_ids),
                     head.chunk.text,
+                    enable_thinking=enable_thinking,
                 )
             )
         except ValueError:
@@ -405,8 +411,9 @@ class BaseBackend:
                     seeds[phase] = seed
                     kwargs["seed"] = seed
                 return self._generate_until(text, stops, budget, temperature, **kwargs)
-            thought = sample(prompt_text, [THINK_CLOSE], self.cfg.max_thought_tokens,
-                             None, "thought")
+            thought = (sample(prompt_text, [THINK_CLOSE], self.cfg.max_thought_tokens,
+                              None, "thought") if self.cfg.enable_thinking
+                       else self._generate_thought(prompt_text))
             thought_text = thought.text + (THINK_CLOSE if not thought.stop_found else "")
             state = sample(prompt_text + thought_text + STATE_OPEN, [STATE_CLOSE],
                            self.cfg.max_state_tokens, self.cfg.rollout_temperature, "state")
@@ -708,9 +715,7 @@ class HFBackend(BaseBackend):
         self, prompt_text: str, skillset: SkillSet, task_key: str, *, greedy: bool, hmm_context=None
     ) -> HeadGeneration:
         temperature = None if greedy else self.cfg.rollout_temperature
-        thought = self._generate_until(
-            prompt_text, [THINK_CLOSE], self.cfg.max_thought_tokens, temperature
-        )
+        thought = self._generate_thought(prompt_text, temperature)
         thought_text = thought.text + (THINK_CLOSE if not thought.stop_found else "")
         state_prompt = prompt_text + thought_text + STATE_OPEN
         compile_started = time.perf_counter()
@@ -766,7 +771,8 @@ class HFBackend(BaseBackend):
         action_started = time.perf_counter()
 
         state_fields = parse_state(
-            parse_turn(head.chunk.text, "x</action>", use_state=True).state,
+            parse_turn(head.chunk.text, "x</action>", use_state=True,
+                       enable_thinking=self.cfg.enable_thinking).state,
             skillset.state_schemas[task_key],
             skillset,
         )
@@ -788,7 +794,8 @@ class HFBackend(BaseBackend):
 
         try:
             prefix_ids = hmm_prefix_token_ids(
-                self.tokenizer, list(head.chunk.token_ids), head.chunk.text
+                self.tokenizer, list(head.chunk.token_ids), head.chunk.text,
+                enable_thinking=self.cfg.enable_thinking,
             )
         except ValueError:
             prefix_ids = []
@@ -836,7 +843,8 @@ class HFBackend(BaseBackend):
         except ValueError:
             action_ids = []
 
-        parsed = parse_turn(head.chunk.text, raw_tail, use_state=True)
+        parsed = parse_turn(head.chunk.text, raw_tail, use_state=True,
+                            enable_thinking=self.cfg.enable_thinking)
         if not policy.fsm.accepts(raw_tail):
             raise RuntimeError(
                 "token DFA output does not decode to the compiled policy language: "
@@ -1089,13 +1097,14 @@ class VLLMBackend(BaseBackend):
             for candidate_index in range(count)
         ]
 
-        thoughts = self._generate_batch_until(
-            [prompt_text] * count,
-            [THINK_CLOSE],
-            self.cfg.max_thought_tokens,
-            temperature,
-            thought_seeds,
-        )
+        if self.cfg.enable_thinking:
+            thoughts = self._generate_batch_until(
+                [prompt_text] * count, [THINK_CLOSE], self.cfg.max_thought_tokens,
+                temperature, thought_seeds,
+            )
+        else:
+            thoughts = [self._generate_thought(prompt_text) for _ in range(count)]
+            thought_seeds = [None] * count
         if use_state:
             state_prompts = [
                 prompt_text

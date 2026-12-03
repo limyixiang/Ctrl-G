@@ -430,6 +430,15 @@ class RolloutCollectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "temperature"):
             run_rollouts.validate_resume_metadata(existing, expected)
 
+    def test_resume_defaults_legacy_thinking_to_on_and_rejects_mode_change(self):
+        legacy = {field: None for field in run_rollouts.RESUME_COMPATIBILITY_FIELDS
+                  if field != "enable_thinking"}
+        run_rollouts.validate_resume_metadata(legacy, {**legacy, "enable_thinking": True})
+        for old, new in ((legacy, {**legacy, "enable_thinking": False}),
+                         ({**legacy, "enable_thinking": False}, {**legacy, "enable_thinking": True})):
+            with self.assertRaisesRegex(ValueError, "enable_thinking"):
+                run_rollouts.validate_resume_metadata(old, new)
+
     def test_resume_rejects_collection_with_older_execution_gate(self):
         expected = {field: None for field in run_rollouts.RESUME_COMPATIBILITY_FIELDS}
         expected["collection_execution_policy"] = run_rollouts.COLLECTION_EXECUTION_POLICY

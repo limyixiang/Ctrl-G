@@ -1,6 +1,7 @@
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from ctrlg_alfworld.agent_loop import parse_initial_observation, run_episode
@@ -14,7 +15,7 @@ class CharacterTokenizer:
         return [ord(character) for character in text]
 
     def apply_chat_template(self, messages, tokenize, add_generation_prompt, enable_thinking):
-        return "\n".join(message["content"] for message in messages) + "\n<think>"
+        return "\n".join(message["content"] for message in messages) + ("\n<think>" if enable_thinking else "")
 
 
 STATE = (
@@ -38,9 +39,10 @@ class FakeBackend:
         self.prompt_texts.append(prompt_text)
         self.contexts.append(hmm_context)
         self.hmm_flags.append(use_hmm)
-        head = f"choose</think><state>{STATE}</state><action>"
+        enabled = getattr(getattr(self, "cfg", None), "enable_thinking", True)
+        head = ("choose</think>" if enabled else "") + f"<state>{STATE}</state><action>"
         tail = "look</action>"
-        parsed = parse_turn(head, tail, use_state=True)
+        parsed = parse_turn(head, tail, use_state=True, enable_thinking=enabled)
         return TurnGeneration(
             parsed=parsed,
             head_token_ids=tuple(self.tokenizer.encode(head)),
@@ -86,6 +88,21 @@ class AgentLoopTests(unittest.TestCase):
         )
         self.assertEqual(room, "You are in a kitchen.\n\nYou see a countertop 1.")
         self.assertEqual(task, "put a mug on shelf 1.")
+
+    def test_thinking_off_reaches_prompt_rendering_in_every_condition(self):
+        prompts = []
+        for condition in condition_choices():
+            backend = FakeBackend()
+            backend.cfg = SimpleNamespace(enable_thinking=False)
+            episode = run_episode(OneStepEnvironment(), backend, self.skills, condition)
+            self.assertFalse(episode.enable_thinking)
+            self.assertTrue(episode.steps[0].parse_ok)
+            self.assertEqual(episode.steps[0].thought, "")
+            prompt = backend.prompt_texts[0]
+            self.assertNotIn("Use the model's native thinking mode", prompt)
+            self.assertFalse(prompt.endswith("<think>"))
+            prompts.append(prompt)
+        self.assertEqual(len(set(prompts)), 1)
 
     def test_decoder_never_receives_admissible_commands(self):
         prompts = []

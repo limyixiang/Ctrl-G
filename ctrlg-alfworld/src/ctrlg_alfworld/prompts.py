@@ -37,6 +37,7 @@ def build_user_prompt(
     obs_history: list[Step],
     *,
     use_state: bool,
+    enable_thinking: bool = True,
 ):
     """Build one prompt for the matched state-agent experiment.
 
@@ -44,14 +45,22 @@ def build_user_prompt(
     experimental conditions therefore receive byte-identical skill and prompt
     content for an identical trajectory.
 
-    Native model thinking is enabled by :func:`render_prompt`, so this prompt
-    must not request a second, manually generated ``<think>`` block.
+    Native thinking is controlled by :func:`render_prompt`. With thinking off,
+    render the shipped skill's output instructions without requesting thoughts.
+    The source skill bytes (and their provenance hash) remain unchanged.
 
     ``initial_observation`` is kept separate from ``obs_history`` because each
     :class:`Step` stores the observation produced *after* its action. Including
     it explicitly preserves the complete trajectory on subsequent turns.
     """
     parts = []
+    if not enable_thinking:
+        skill_content = skill_content.replace(
+            "Use the model's native thinking mode, then ", "Directly emit "
+        ).replace(
+            "Use the model's native thinking mode. After thinking, emit ",
+            "Directly emit ",
+        )
     skill = SKILL_TEMPLATE.format(skill_content=skill_content)
     parts.append(skill)
 
@@ -61,19 +70,16 @@ def build_user_prompt(
         action_history.append(f"\t> {h.observation.strip()}")
     action_history = "\n".join(action_history)
 
-    # if use_state:
-    #     state_instruction = (
-    #         f"After thinking, emit one short state in {STATE_OPEN} "
-    #         f"{STATE_CLOSE}, then emit exactly one action in "
-    #         f"{ACTION_OPEN} {ACTION_CLOSE}."
-    #     )
-    # else:
-    #     state_instruction = (
-    #         f"After thinking, emit exactly one action in {ACTION_OPEN} "
-    #         f"{ACTION_CLOSE}, with no text between the thinking span and "
-    #         f"{ACTION_OPEN}."
-    #     )
     state_instruction = ""
+    if not enable_thinking:
+        blocks = (
+            f"one {STATE_OPEN}...{STATE_CLOSE} block followed by "
+            if use_state else ""
+        )
+        state_instruction = (
+            f"Directly emit {blocks}one {ACTION_OPEN}...{ACTION_CLOSE} block. "
+            "Do not emit a <think> block or reasoning prose."
+        )
 
     if len(obs_history) > 0:
         obs_template = _load_md(TEMPLATED_OBS_WITH_HIST_PATH)
@@ -96,12 +102,17 @@ def build_user_prompt(
     return "\n".join(parts)
 
 
-def render_prompt(tokenizer, system_prompt: str, user_prompt: str) -> str:
+def render_prompt(
+    tokenizer, system_prompt: str, user_prompt: str, *, enable_thinking: bool = True
+) -> str:
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt}
     ]
-    return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=True)
+    return tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True,
+        enable_thinking=enable_thinking,
+    )
 
 
 # ReAct gamefile-prefix -> few-shot key mapping (ysymyth/ReAct alfworld.ipynb)

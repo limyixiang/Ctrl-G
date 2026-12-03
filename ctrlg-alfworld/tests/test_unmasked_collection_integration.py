@@ -26,7 +26,10 @@ SPEC.loader.exec_module(collector)
 @pytest.mark.parametrize("exhausted, accepted_state", [
     (False, "valid"), (False, "malformed"), (False, "truncated"), (True, None),
 ])
-def test_retries_are_saved_and_resume_preserves_nonempty_rejected_attempts(tmp_path, exhausted, accepted_state):
+@pytest.mark.parametrize("enable_thinking", [True, False])
+def test_retries_are_saved_and_resume_preserves_nonempty_rejected_attempts(
+    tmp_path, exhausted, accepted_state, enable_thinking
+):
     class Environment:
         actions = []
         def seed(self, seed):
@@ -50,16 +53,21 @@ def test_retries_are_saved_and_resume_preserves_nonempty_rejected_attempts(tmp_p
     alfworld.agents = agents
     agents.environment = env_module
     env_module.get_environment = lambda kind: lambda *args, **kwargs: Factory()
+    class ThinkingTokenizer(Tokenizer):
+        def apply_chat_template(self, messages, **kwargs):
+            assert kwargs["enable_thinking"] is enable_thinking
+            return "\n".join(m["content"] for m in messages) + ("\n<think>" if enable_thinking else "")
     class Backend(BaseBackend):
         def __init__(self, model, *, gen_config, **kwargs):
-            self.tokenizer = Tokenizer()
+            self.tokenizer = ThinkingTokenizer()
             self.cfg = gen_config
             self.attempt = -1
         def _generate_until(self, prompt, stops, budget, temperature):
             if stops == ["</think>"]:
-                self.attempt += 1
+                assert enable_thinking
                 text, closed = "reason</think>", True
             elif stops == ["</state>"]:
+                self.attempt += 1
                 if self.attempt == 0:
                     text, closed = "{task:", False
                 elif self.attempt == 1 or exhausted:
@@ -80,6 +88,8 @@ def test_retries_are_saved_and_resume_preserves_nonempty_rejected_attempts(tmp_p
             return GeneratedChunk(text, tuple(self.tokenizer.encode(text)), closed, not closed, .01)
     arguments = [str(SCRIPT), "--backend", "hf", "--model", "character", "--num_episodes", "1",
                  "--max_steps", "2", "--collection_max_attempts", "3", "--out", str(tmp_path)]
+    if not enable_thinking:
+        arguments += ["--thinking", "off"]
     with patch.dict(sys.modules, {"alfworld":alfworld, "alfworld.agents":agents,
                                  "alfworld.agents.environment":env_module}), \
          patch.object(collector, "HFBackend", Backend), patch.object(sys, "argv", arguments):
@@ -89,6 +99,13 @@ def test_retries_are_saved_and_resume_preserves_nonempty_rejected_attempts(tmp_p
     assert [s["selected_for_execution"] for s in samples] == ([False]*3 if exhausted else [False,False,True,True])
     assert all("hmm_context_token_ids" not in s and "hmm_context_steps" not in s for s in samples)
     metadata = json.loads((tmp_path/"metadata.json").read_text())
+    assert metadata["enable_thinking"] is enable_thinking
+    assert all(s["enable_thinking"] is enable_thinking for s in samples)
+    if not enable_thinking:
+        assert all(not s["used_thought_repair"] and not s["thought_truncated"] for s in samples)
+        assert all(s["thought_token_ids"] == [] and s["thought_latency_seconds"] == 0 for s in samples)
+        assert all(s["hmm_target_start_in_head"] == 0 for s in samples)
+        assert all("missing_think_close" not in s["parse_errors"] for s in samples)
     assert "hmm_context_steps" not in metadata and "max_hmm_context_tokens" not in metadata
     assert "hmm_context_steps" not in collector.RESUME_COMPATIBILITY_FIELDS
     assert "max_hmm_context_tokens" not in collector.RESUME_COMPATIBILITY_FIELDS
@@ -103,6 +120,12 @@ def test_retries_are_saved_and_resume_preserves_nonempty_rejected_attempts(tmp_p
     rows = load_eligible_records(tmp_path/"samples.jsonl")
     assert len(rows) == len(samples)
     regime = validate_prompt_regime(rows)
+    assert regime["enable_thinking"] is enable_thinking
+    with pytest.raises(ValueError, match="enable_thinking"):
+        validate_prompt_regime([rows[0], {**rows[0], "enable_thinking": not enable_thinking}])
+    if enable_thinking:
+        legacy = [{k: v for k, v in rows[0].items() if k != "enable_thinking"}]
+        assert validate_prompt_regime(legacy)["enable_thinking"] is True
     assert regime["collection_execution_policy"] == metadata["collection_execution_policy"]
     contextual = build_contextual_records(Tokenizer(), rows, tmp_path/"history.jsonl", k=1)
     assert len({tuple(s["hmm_context_token_ids"]) for s in contextual[:3]}) == 1

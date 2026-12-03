@@ -347,6 +347,12 @@ def validate_comparable(
     problems = []
     for condition in conditions:
         candidate = summaries[condition]
+        # Before the toggle existed, all runs used native thinking.
+        thinking = candidate.get("enable_thinking", True)
+        if type(thinking) is not bool:
+            problems.append(f"{condition}: enable_thinking must be a boolean")
+        elif thinking != baseline.get("enable_thinking", True):
+            problems.append(f"{condition}: enable_thinking differs from state_prompt")
         missing = [
             field for field in COMPARABILITY_FIELDS + ("episode_gamefiles", "factors")
             if field not in candidate
@@ -525,6 +531,7 @@ def main():
         "estimand": ("hard masking minus prompt-only; each Ctrl-G arm minus hard masking" if has_mask else
                      "each Ctrl-G arm minus prompt_only" if is_grid else "state_ctrlg minus state_prompt"),
         "model": summaries[baseline]["model"],
+        "enable_thinking": summaries[baseline].get("enable_thinking", True),
         "split": summaries[baseline]["split"],
         "seed": summaries[baseline]["seed"],
         "max_steps": summaries[baseline]["max_steps"],

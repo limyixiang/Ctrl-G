@@ -68,6 +68,7 @@ RESUME_COMPATIBILITY_FIELDS = (
     "constrained_state_collection",
     "max_steps",
     "max_thought_tokens",
+    "enable_thinking",
     "max_state_tokens",
     "max_action_tokens",
     "temperature",
@@ -163,10 +164,12 @@ def write_json_atomic(path: Path, value) -> None:
 def validate_resume_metadata(existing: dict, expected: dict) -> None:
     mismatches = []
     for field in RESUME_COMPATIBILITY_FIELDS:
-        if existing.get(field) != expected.get(field):
+        # Collections predating the toggle always used native thinking.
+        default = True if field == "enable_thinking" else None
+        if existing.get(field, default) != expected.get(field, default):
             mismatches.append(
-                f"{field}: existing={existing.get(field)!r}, "
-                f"requested={expected.get(field)!r}"
+                f"{field}: existing={existing.get(field, default)!r}, "
+                f"requested={expected.get(field, default)!r}"
             )
     if mismatches:
         raise ValueError(
@@ -685,6 +688,8 @@ def main():
     parser.add_argument("--num_episodes", type=int, default=100)
     parser.add_argument("--max_steps", type=int, default=50)
     parser.add_argument("--max_thought_tokens", type=int, default=1024)
+    parser.add_argument("--thinking", choices=("on", "off"), default="on",
+                        help="Enable native thought generation (default: on)")
     parser.add_argument("--max_state_tokens", type=int, default=512)
     parser.add_argument("--max_action_tokens", type=int, default=32)
     parser.add_argument("--collection_max_attempts", type=int, default=5)
@@ -757,6 +762,7 @@ def main():
     env.seed(args.seed)
 
     generation_config = GenConfig(
+        enable_thinking=args.thinking == "on",
         max_thought_tokens=args.max_thought_tokens,
         max_state_tokens=args.max_state_tokens,
         max_action_tokens=args.max_action_tokens,
@@ -789,6 +795,7 @@ def main():
         "sampling_policy": "unmasked_all_attempts_bounded_action_retry",
         "collection_execution_policy": COLLECTION_EXECUTION_POLICY,
         "prompt_format": PROMPT_FORMAT,
+        "enable_thinking": generation_config.enable_thinking,
         "schema_version": skillset.schema_version,
         "policy_version": skillset.policy_version,
         "no_oracle_filtering": True,
@@ -799,7 +806,10 @@ def main():
         "max_action_tokens": args.max_action_tokens,
         "temperature": args.temperature,
         "seed": args.seed,
-        "generation_schedule": "greedy_thought_unmasked_sampled_state_and_action",
+        "generation_schedule": (
+            "greedy_thought_unmasked_sampled_state_and_action"
+            if generation_config.enable_thinking else "unmasked_sampled_state_and_action"
+        ),
         "rollout_sample_format": ROLLOUT_SAMPLE_FORMAT,
         "collection_max_attempts": args.collection_max_attempts,
         "candidate_seed_scheme": (
@@ -853,6 +863,7 @@ def main():
                 file=sys.stderr,
             )
         metadata = existing_metadata
+        metadata.setdefault("enable_thinking", True)
         metadata["resume_count"] = int(metadata.get("resume_count", 0)) + 1
         metadata.setdefault("resume_history", []).append(
             {
@@ -941,9 +952,11 @@ def main():
                     current_observation=observation,
                     obs_history=history,
                     use_state=use_state,
+                    enable_thinking=generation_config.enable_thinking,
                 )
                 prompt_text = render_prompt(
-                    backend.tokenizer, SYSTEM_INSTRUCTION, user_prompt
+                    backend.tokenizer, SYSTEM_INSTRUCTION, user_prompt,
+                    enable_thinking=generation_config.enable_thinking,
                 )
                 prompt_token_ids = backend.tokenizer.encode(
                     prompt_text, add_special_tokens=False
@@ -996,6 +1009,7 @@ def main():
                         "task_key": task_key,
                         "use_state": use_state,
                         "prompt_format": PROMPT_FORMAT,
+                        "enable_thinking": generation_config.enable_thinking,
                         "schema_version": skillset.schema_version,
                         "policy_version": skillset.policy_version,
                         "constrained_state_collection": False,
@@ -1159,6 +1173,7 @@ def main():
             os.fsync(samples_file.fileno())
             episode_record = {
                 "episode": episode_index,
+                "enable_thinking": generation_config.enable_thinking,
                 "gamefile": gamefile,
                 "task_key": task_key,
                 "success": success,
@@ -1170,6 +1185,7 @@ def main():
             }
             history_record = {
                 "episode": episode_index,
+                "enable_thinking": generation_config.enable_thinking,
                 "gamefile": gamefile,
                 "task_key": task_key,
                 "success": success,

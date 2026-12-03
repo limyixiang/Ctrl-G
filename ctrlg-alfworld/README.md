@@ -127,13 +127,57 @@ the selected required action.
 
 ## Generation
 
-Strict generation has five phases:
+Native thinking is **on by default**. Both `scripts/run_eval.py` and
+`scripts/run_rollouts.py` accept `--thinking on|off`; programmatic callers use
+`GenConfig(enable_thinking=False)` and pass the same setting to
+`build_user_prompt` and `render_prompt`.
+
+```bash
+python ctrlg-alfworld/scripts/run_eval.py \
+  --model Qwen/Qwen3.5-4B --condition state_mask --thinking off \
+  --out results/alfworld/4b_mask_thinking_off
+
+MODEL=Qwen/Qwen3.5-4B THINKING=off OUTPUT=results/alfworld/grid_4b_thinking_off \
+  sbatch ctrlg-alfworld/slurm/eval_grid.sh
+
+THINKING=off OUTPUT=results/alfworld/4b_rollouts_thinking_off \
+  MODEL=Qwen/Qwen3.5-4B sbatch ctrlg-alfworld/slurm/collect_hmm_samples.sh
+```
+
+The grid example also requires `HMM_K8` and `HMM_K4` as described below.
+`THINKING=on|off` is supported by `slurm/alfworld_eval.sh`,
+`slurm/eval_grid.sh`, `slurm/collect_hmm_samples.sh`, and
+`scripts/submit_all.sh`. The bulk submitter adds `_thinking_off` to its job
+names and collection directories in off mode. Give other launchers separate
+`OUTPUT` directories when comparing modes.
+
+Thinking off sets the chat template's `enable_thinking=False`, renders the
+shipped skill's two thinking instructions as direct-output instructions, and
+skips the native thought request entirely. The raw skill file and hash stay
+unchanged. There are no generated thought tokens, thought latency, or synthetic
+thought closers. State/action generation, constraints, budgets, and sampling
+settings remain the same; `max_thought_tokens` is unused in off mode. Parsing
+accepts state/action output without a thinking span and flags unexpected
+generated thinking. The HMM target starts at `<state>` in either mode.
+
+Collection metadata, samples, evaluation summaries, and episode records save
+`enable_thinking`. Resume and dataset building reject mixed thinking modes,
+and result summaries require the same mode across their compared arms. Older
+artifacts without this field are treated as thinking on. Dataset/checkpoint
+provenance carries the collection mode. Evaluation can reuse an HMM collected
+under the other mode for a transfer ablation; its original collection mode is
+retained in `hmm_provenance`. To train a matched HMM, collect in the desired
+mode and build/train into separate data and checkpoint directories.
+
+With thinking on, strict generation has five phases:
 
 1. Native thought generation.
 2. State body plus `</state>` under the schema DFA and context-conditioned HMM, including a bounded generic action continuation in its lookahead.
 3. Guaranteed-valid YAML parsing.
 4. Per-turn policy-language compilation from declared fields.
 5. Action body plus `</action>` under the policy DFA and the same HMM, followed by EOS.
+
+Thinking off skips phase 1 in all three conditions.
 
 `state_mask` follows these same phases with only the hard DFA logits processor
 in phases 2 and 5. Its action stops at `</action>` without a sampled terminal EOS.

@@ -152,6 +152,20 @@ class SummaryTests(unittest.TestCase):
     def test_valid_pair(self):
         module.validate_comparable(summaries())
 
+    def test_thinking_modes_must_match_and_legacy_defaults_to_on(self):
+        for grid in (False, True):
+            values = grid_summaries() if grid else summaries()
+            validate = module.validate_grid if grid else module.validate_comparable
+            treatment = "k8" if grid else "state_ctrlg"
+            values[treatment]["enable_thinking"] = True
+            validate(values)
+            values[treatment]["enable_thinking"] = False
+            with self.assertRaisesRegex(ValueError, "enable_thinking"):
+                validate(values)
+            for value in values.values():
+                value["enable_thinking"] = False
+            validate(values)
+
     def test_mask_arm_requires_matched_constraints_settings_and_no_hmm(self):
         for grid in (False, True):
             arm = "mask_only" if grid else "state_mask"

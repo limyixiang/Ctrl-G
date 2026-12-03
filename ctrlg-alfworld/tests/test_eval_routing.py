@@ -152,8 +152,9 @@ class EvalRoutingTests(unittest.TestCase):
             metadata_path.write_text(json.dumps(metadata))
             config = root / "config.yaml"
             config.write_text("general: {}\nenv: {type: TestEnv}\n")
-            for condition in ("state_prompt", "state_ctrlg", "state_mask"):
-                with self.subTest(condition=condition), patch.dict(sys.modules, {
+            for condition, enabled in [(c, t) for c in ("state_prompt", "state_ctrlg", "state_mask")
+                                       for t in (True, False)]:
+                with self.subTest(condition=condition, thinking=enabled), patch.dict(sys.modules, {
                     "alfworld": alfworld, "alfworld.agents": agents,
                     "alfworld.agents.environment": environment,
                 }), patch.object(sys, "argv", [
@@ -161,13 +162,16 @@ class EvalRoutingTests(unittest.TestCase):
                     "--hmm", directory, "--condition", condition,
                     "--config", str(config), "--out", directory,
                     "--num_episodes", "0", "--device", "cpu", "--allow-skills-mismatch",
+                    *([] if enabled else ["--thinking", "off"]),
                 ]), patch.object(run_eval, "HFBackend"), patch.object(run_eval, "runtime_versions", return_value={}):
                     run_eval.main()
                     summary = json.loads((root / f"summary_{condition}.json").read_text())
                     self.assertTrue(summary["allow_skills_mismatch"])
+                    self.assertIs(summary["enable_thinking"], enabled)
                     self.assertEqual(summary["skills_sha256"], self.skills.content_sha256)
                     self.assertEqual(summary["hmm_provenance"], metadata if condition == "state_ctrlg" else None)
                     backend_kwargs = run_eval.HFBackend.call_args.kwargs
+                    self.assertIs(backend_kwargs["gen_config"].enable_thinking, enabled)
                     self.assertEqual(backend_kwargs["hmm_path"], directory if condition == "state_ctrlg" else None)
                     if condition == "state_mask":
                         self.assertEqual(summary["factors"], {

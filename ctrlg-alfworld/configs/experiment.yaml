@@ -7,6 +7,7 @@ experiment:
   seed: 42
   max_steps: 50
   max_thought_tokens: 1024
+  enable_thinking: true
   max_state_tokens: 512
   max_action_tokens: 32
   min_action_tokens: 1

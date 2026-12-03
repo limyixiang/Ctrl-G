@@ -116,6 +116,8 @@ def main():
         help="Matched action beam width across arms (default: 1)",
     )
     parser.add_argument("--max_thought_tokens", type=int, default=1024)
+    parser.add_argument("--thinking", choices=("on", "off"), default="on",
+                        help="Enable native thought generation (default: on)")
     parser.add_argument("--max_state_tokens", type=int, default=512)
     parser.add_argument("--max_action_tokens", type=int, default=32)
     parser.add_argument("--min_action_tokens", type=int, default=1)
@@ -172,6 +174,7 @@ def main():
     env = env_factory.init_env(batch_size=1)
 
     generation_config = GenConfig(
+        enable_thinking=args.thinking == "on",
         max_thought_tokens=args.max_thought_tokens,
         max_state_tokens=args.max_state_tokens,
         max_action_tokens=args.max_action_tokens,
@@ -323,6 +326,7 @@ def main():
         "tokenizer": args.model,
         "prompt_format": PROMPT_FORMAT,
         "hmm": hmm_path,
+        "enable_thinking": generation_config.enable_thinking,
         "hmm_sha256": artifact_sha256(hmm_path) if hmm_path else None,
         "state_hmm_applied_steps": state_hmm_steps,
         "state_hmm_skip_reasons": dict(state_hmm_skips),

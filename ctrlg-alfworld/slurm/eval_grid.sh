@@ -16,6 +16,12 @@
 
 set -euo pipefail
 
+THINKING=${THINKING:-on}
+case "$THINKING" in
+  on|off) ;;
+  *) echo "THINKING must be on or off" >&2; exit 2 ;;
+esac
+
 WORKDIR=${SLURM_SUBMIT_DIR:-$PWD}
 cd "$WORKDIR"
 mkdir -p logs
@@ -67,6 +73,7 @@ esac
 python ctrlg-alfworld/scripts/run_eval.py \
   --model "$MODEL" \
   --condition "$CONDITION" \
+  --thinking "$THINKING" \
   --skills "$SKILLS" \
   "${SKILLS_ARGS[@]}" \
   "${HMM_ARGS[@]}" \

@@ -205,6 +205,10 @@ def validate_prompt_regime(records: list[dict]) -> dict:
         "collection_max_attempts",
     )
     result = {}
+    thinking_modes = [record.get("enable_thinking", True) for record in records]
+    if any(type(mode) is not bool for mode in thinking_modes) or len(set(thinking_modes)) != 1:
+        raise ValueError("records do not share one boolean enable_thinking")
+    result["enable_thinking"] = thinking_modes[0]
     for field in fields:
         values = {record.get(field) for record in records}
         if len(values) != 1 or None in values:

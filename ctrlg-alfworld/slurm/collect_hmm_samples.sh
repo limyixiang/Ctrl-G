@@ -17,6 +17,12 @@
 
 set -euo pipefail
 
+THINKING=${THINKING:-on}
+case "$THINKING" in
+  on|off) ;;
+  *) echo "THINKING must be on or off" >&2; exit 2 ;;
+esac
+
 WORKDIR=${SLURM_SUBMIT_DIR:-$PWD}
 cd "$WORKDIR"
 mkdir -p logs
@@ -88,6 +94,7 @@ python ctrlg-alfworld/scripts/run_rollouts.py \
   --num_episodes "$EPISODES" \
   --temperature "$TEMPERATURE" \
   --collection_max_attempts "$COLLECTION_MAX_ATTEMPTS" \
+  --thinking "$THINKING" \
   --max_thought_tokens 1024 \
   --max_state_tokens 512 \
   --max_action_tokens 32 \

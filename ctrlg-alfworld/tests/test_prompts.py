@@ -1,9 +1,27 @@
 import unittest
+from pathlib import Path
+from unittest.mock import Mock
 
-from ctrlg_alfworld.prompts import Step, build_user_prompt
+from ctrlg_alfworld.prompts import Step, build_user_prompt, render_prompt
 
 
 class PromptTests(unittest.TestCase):
+    def test_thinking_mode_controls_template_and_shipped_skill_instructions(self):
+        skill = (Path(__file__).resolve().parents[1] / "templates/SKILLS.md").read_text()
+        arguments = dict(skill_content=skill, task_description="put cup", initial_observation="room",
+                         current_observation="room", obs_history=[], use_state=True)
+        default = build_user_prompt(**arguments)
+        self.assertEqual(default, build_user_prompt(**arguments, enable_thinking=True))
+        self.assertIn("Use the model's native thinking mode", default)
+        off = build_user_prompt(**arguments, enable_thinking=False)
+        self.assertNotIn("Use the model's native thinking mode", off)
+        self.assertNotIn("After thinking", off)
+        self.assertIn("Do not emit a <think> block", off)
+        for enabled in (True, False):
+            tokenizer = Mock()
+            render_prompt(tokenizer, "system", "user", enable_thinking=enabled)
+            self.assertIs(tokenizer.apply_chat_template.call_args.kwargs["enable_thinking"], enabled)
+
     def make_prompt(self, history=None):
         return build_user_prompt(
             skill_content="Keep searching systematically.",

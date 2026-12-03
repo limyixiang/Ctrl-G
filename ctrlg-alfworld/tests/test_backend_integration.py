@@ -128,6 +128,12 @@ class BackendIntegrationTests(unittest.TestCase):
         self.assertNotIn("admissible", repr(seen))
 
     def test_mask_only_uses_hard_processors_in_both_phases_with_matched_decoding(self):
+        self.check_mask_only(enable_thinking=True)
+
+    def test_mask_only_thinking_off_skips_thought_and_preserves_hard_masks(self):
+        self.check_mask_only(enable_thinking=False)
+
+    def check_mask_only(self, *, enable_thinking):
         import torch
         from ctrlg_alfworld.constraints import HardDFALogitsProcessor
 
@@ -138,7 +144,8 @@ class BackendIntegrationTests(unittest.TestCase):
                     backend = object.__new__(HFBackend)
                     backend.tokenizer, backend.vocab_size, backend.device = tokenizer, len(tokenizer), "cpu"
                     backend.cfg = GenConfig(beam_size=3, do_sample=sample, temperature=.6,
-                                            rollout_temperature=.4, min_action_tokens=2)
+                                            rollout_temperature=.4, min_action_tokens=2,
+                                            enable_thinking=enable_thinking)
                     backend.hmm_model = checkpoint
                     calls = []
 
@@ -178,11 +185,19 @@ class BackendIntegrationTests(unittest.TestCase):
                     self.assertEqual(turn.hmm_prefix_token_ids, ())
                     self.assertEqual(turn.hmm_context_token_ids, ())
                     self.assertFalse(turn.hmm_context_truncated)
-                    self.assertEqual([kw["num_beams"] for kw in calls], [1, 1, 1 if sample else 3])
-                    self.assertEqual([kw["temperature"] for kw in calls], [.4, .4, .6] if sample else [None]*3)
-                    self.assertEqual(calls[1]["max_new_tokens"], backend.cfg.max_state_tokens)
-                    self.assertEqual(calls[2]["max_new_tokens"], backend.cfg.max_action_tokens)
-                    self.assertEqual(calls[2]["min_new_tokens"], backend.cfg.min_action_tokens)
+                    self.assertEqual([kw["num_beams"] for kw in calls],
+                                     ([1] if enable_thinking else []) + [1, 1 if sample else 3])
+                    self.assertEqual([kw["temperature"] for kw in calls],
+                                     (([.4] if enable_thinking else []) + [.4, .6]) if sample else [None]*len(calls))
+                    self.assertEqual(calls[-2]["max_new_tokens"], backend.cfg.max_state_tokens)
+                    self.assertEqual(calls[-1]["max_new_tokens"], backend.cfg.max_action_tokens)
+                    self.assertEqual(calls[-1]["min_new_tokens"], backend.cfg.min_action_tokens)
+                    if not enable_thinking:
+                        self.assertEqual(turn.thought_token_ids, ())
+                        self.assertEqual(turn.thought_latency_seconds, 0)
+                        self.assertFalse(turn.used_thought_repair or turn.thought_truncated)
+                        self.assertTrue(turn.parsed.parse_ok)
+                        self.assertNotIn("</think>", tokenizer.decode(turn.head_token_ids))
 
     def test_hard_mask_rejects_incomplete_or_unaccepted_output(self):
         import torch
@@ -384,14 +399,54 @@ class BackendIntegrationTests(unittest.TestCase):
         self.assertTrue(all(t.state_schema_valid for t in turns))
         self.assertTrue(all(t.state_attempts == 1 for t in turns))
 
+    def test_vllm_thinking_off_batches_only_state_and_action_with_stable_seeds(self):
+        for use_state in (False, True):
+            with self.subTest(use_state=use_state):
+                backend = object.__new__(VLLMBackend)
+                backend.tokenizer = CharacterTokenizer()
+                backend.cfg = GenConfig(seed=17, enable_thinking=False)
+                calls = []
+
+                def generate(prompts, stops, cap, temperature, seeds):
+                    calls.append((prompts, stops, seeds))
+                    text = STATE + "</state>" if stops == ["</state>"] else "look</action>"
+                    return [chunk(text, backend.tokenizer) for _ in prompts]
+
+                backend._generate_batch_until = generate
+                turns = backend.generate_turns_unconstrained(
+                    "P", count=2, use_state=use_state, seed_context=(2, 3)
+                )
+                self.assertEqual([c[1] for c in calls],
+                                 ([["</state>"]] if use_state else []) + [["</action>"]])
+                for prompts, stops, seeds in calls:
+                    phase = "state" if stops == ["</state>"] else "action"
+                    self.assertEqual(seeds, [backend._stable_seed(17, (2, 3), i, phase) for i in range(2)])
+                    self.assertTrue(all("think>" not in prompt for prompt in prompts))
+                for turn in turns:
+                    self.assertTrue(turn.parsed.parse_ok)
+                    self.assertIsNone(turn.head_seed)
+                    self.assertEqual(turn.thought_token_ids, ())
+                    self.assertEqual(turn.thought_latency_seconds, 0)
+                    self.assertFalse(turn.used_thought_repair)
+                    self.assertEqual(turn.hmm_target_start_in_head, 0)
+                    self.assertEqual(turn.total_generated_tokens,
+                                     len(turn.state_token_ids) + len(turn.tail_token_ids))
+
     def test_joint_inference_uses_context_in_both_hmm_phases_with_matched_sampling(self):
+        self.check_joint_inference(enable_thinking=True)
+
+    def test_joint_inference_thinking_off_preserves_hmm_prefix_and_token_accounting(self):
+        self.check_joint_inference(enable_thinking=False)
+
+    def check_joint_inference(self, *, enable_thinking):
         import torch
         from ctrlg import HMM
         from ctrlg_alfworld.hmm_context import build_hmm_context
         tokenizer = CharacterTokenizer()
         backend = object.__new__(HFBackend)
         backend.tokenizer, backend.vocab_size, backend.device = tokenizer, len(tokenizer), "cpu"
-        backend.cfg = GenConfig(do_sample=True, temperature=.6, rollout_temperature=.4)
+        backend.cfg = GenConfig(do_sample=True, temperature=.6, rollout_temperature=.4,
+                                enable_thinking=enable_thinking)
         backend.hmm_model = HMM(2, len(tokenizer), 0)
         calls = []
         class Model:
@@ -423,10 +478,11 @@ class BackendIntegrationTests(unittest.TestCase):
                                      greedy_head=False, hmm_context=context)
         self.assertTrue(turn.state_hmm_applied and turn.hmm_applied)
         self.assertEqual(list(turn.hmm_prefix_token_ids[:len(context.token_ids)]), list(context.token_ids))
-        self.assertEqual(calls[1][1]["temperature"], .4)
-        self.assertEqual(calls[2][1]["temperature"], .6)
-        self.assertEqual(calls[1][1]["num_beams"], 1)
-        state_processor = calls[1][1]["logits_processor"][0]
+        self.assertEqual(len(calls), 3 if enable_thinking else 2)
+        self.assertEqual(calls[-2][1]["temperature"], .4)
+        self.assertEqual(calls[-1][1]["temperature"], .6)
+        self.assertEqual(calls[-2][1]["num_beams"], 1)
+        state_processor = calls[-2][1]["logits_processor"][0]
         self.assertEqual(state_processor.prefix_ids, list(context.token_ids)+tokenizer.encode("<state>"))
         self.assertEqual(state_processor.suffix_ids, [])
         self.assertEqual(turn.parsed.action, "inventory")
@@ -434,8 +490,13 @@ class BackendIntegrationTests(unittest.TestCase):
         calls.clear()
         baseline = backend.generate_turn("P", self.skills, "put", constrained=False,
                                          greedy_head=False, hmm_context=context)
-        self.assertEqual([kw["temperature"] for _,kw in calls], [.4,.4,.6])
+        self.assertEqual([kw["temperature"] for _,kw in calls], [.4,.4,.6] if enable_thinking else [.4,.6])
         self.assertEqual(turn.total_generated_tokens, baseline.total_generated_tokens + 1)
+        self.assertTrue(turn.parsed.parse_ok and baseline.parsed.parse_ok)
+        if not enable_thinking:
+            self.assertEqual(turn.thought_token_ids, ())
+            self.assertEqual(baseline.thought_token_ids, ())
+            self.assertTrue(baseline.parsed.hmm_prefix_text.startswith("<state>"))
 
     def test_training_generates_action_after_invalid_state_and_preserves_spans(self):
         from ctrlg_alfworld.collection import observed_attempt_span
