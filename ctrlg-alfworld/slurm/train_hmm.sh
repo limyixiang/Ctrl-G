@@ -113,4 +113,6 @@ python ctrlg-alfworld/scripts/evaluate_hmm_fit.py \
 # DATA_DIR=results/alfworld/hmm_context_data_9b_k4_b1024_v1 MODEL=Qwen/Qwen3.5-9B OUTPUT=results/alfworld/hmm_context_model_9b_k4_v1 sbatch ctrlg-alfworld/slurm/train_hmm.sh
 # DATA_DIR=results/alfworld/hmm_context_data_9b_k8_b1024_v1 MODEL=Qwen/Qwen3.5-9B OUTPUT=results/alfworld/hmm_context_model_9b_k8_v1 sbatch ctrlg-alfworld/slurm/train_hmm.sh
 # DATA_DIR=results/alfworld/hmm_context_data_4b_k4_b1024_v1 MODEL=Qwen/Qwen3.5-4B OUTPUT=results/alfworld/hmm_context_model_4b_k4_v1 sbatch ctrlg-alfworld/slurm/train_hmm.sh
-# DATA_DIR=results/alfworld/hmm_context_data_4b_k4_b1024_v1 MODEL=Qwen/Qwen3.5-4B OUTPUT=results/alfworld/hmm_context_model_4b_k4_v1 sbatch ctrlg-alfworld/slurm/train_hmm.sh
+# DATA_DIR=results/alfworld/hmm_context_data_4b_k8_b1024_v1 MODEL=Qwen/Qwen3.5-4B OUTPUT=results/alfworld/hmm_context_model_4b_k8_v1 sbatch ctrlg-alfworld/slurm/train_hmm.sh
+# RESUME_CHECKPOINT=776 EM_SCHEDULE='6,8' DATA_DIR=results/alfworld/hmm_context_data_2b_k4_b1024_v1 MODEL=Qwen/Qwen3.5-2B OUTPUT=results/alfworld/hmm_context_model_2b_k4_v1 sbatch ctrlg-alfworld/slurm/train_hmm.sh
+# RESUME_CHECKPOINT=616 EM_SCHEDULE='26,8' DATA_DIR=results/alfworld/hmm_context_data_2b_k8_b1024_v1 MODEL=Qwen/Qwen3.5-2B OUTPUT=results/alfworld/hmm_context_model_2b_k8_v1 sbatch ctrlg-alfworld/slurm/train_hmm.sh

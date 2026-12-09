@@ -6,14 +6,14 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
-#SBATCH --gres=gpu:h100-47:1
+#SBATCH --gres=gpu:h100-96:1
 #SBATCH -o logs/%x_%j.out
 #SBATCH -e logs/%x_%j.err
-#SBATCH --mail-type=END,FAIL
+#SBATCH --mail-type=BEGIN,END,FAIL
 #SBATCH --mail-user=e1121685@u.nus.edu
 
 # Example:
-# MODEL=Qwen/Qwen3.5-9B OVERWRITE=1 EPISODES=3 OUTPUT=results/alfworld/9b_context_rollout_v1 sbatch -p gpu -t 03:00:00 ctrlg-alfworld/slurm/collect_hmm_samples.sh
+# MODEL=Qwen/Qwen3.5-9B THINKING=off OVERWRITE=1 EPISODES=3 OUTPUT=results/testing/9b_context_rollout_v1 sbatch -p gpu -t 03:00:00 --gres=gpu:h100-96:1 ctrlg-alfworld/slurm/collect_hmm_samples.sh
 
 set -euo pipefail
 
