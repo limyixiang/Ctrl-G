@@ -39,6 +39,13 @@ rules, priority handling, and fallback behaviour are described in the
 
 ## Ctrl-G: Logically-constrained LLM inference
 
+### PLaID materials generation
+
+[`ctrlg-plaid/`](ctrlg-plaid/README.md) integrates Skill2Act archive constraints
+with PLaID's native crystal format. It provides native, hard-masking, and HMM-guided
+arms; polymorph-preserving sketch quotas and a strict composition novelty ablation;
+output-only HMM distillation; and Slurm launchers for the existing PLaID/eSEN setup.
+
 The underlying **Ctrl-G** framework was introduced in the paper [_Adaptable Logical Control for Large Language Models_](https://arxiv.org/abs/2406.13892). Ctrl-G combines any production-ready LLM with a Hidden Markov Model (HMM), enabling LLM outputs to adhere to logical constraints represented as deterministic finite automata (DFAs). The original framework documentation follows.
 
 <p align="center">

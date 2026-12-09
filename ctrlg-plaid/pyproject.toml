@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ctrlg-plaid"
+version = "0.1.0"
+description = "Native-format PLaID generation with Skill2Act archive constraints"
+requires-python = ">=3.10"
+dependencies = ["numpy", "pyyaml>=6", "interegular==0.3.3"]
+
+[project.optional-dependencies]
+generation = ["torch>=2.4", "transformers>=4.52,<5", "peft>=0.15", "accelerate", "bitsandbytes", "pandas", "pymatgen", "pyxtal", "huggingface-hub"]
+
+[project.scripts]
+ctrlg-plaid = "ctrlg_plaid.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

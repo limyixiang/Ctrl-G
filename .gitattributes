@@ -3,3 +3,4 @@
 
 # Files that must stay LF everywhere (executed by POSIX shells).
 *.sh text eol=lf
+*.sbatch text eol=lf
