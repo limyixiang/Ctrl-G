@@ -7,11 +7,6 @@ import os
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from ctrlg_alfworld.prompts import PROMPT_FORMAT
-from ctrlg_alfworld.provenance import artifact_sha256, runtime_versions
-from ctrlg_alfworld.vllm_guidance import VLLM_VERSION
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -26,12 +21,24 @@ def main():
     parser.add_argument("--disable-prefix-caching", action="store_true",
                         help="Benchmark control only; production clients reject this manifest")
     args = parser.parse_args()
+    # Set these before importing vLLM or modules that import it transitively.
+    # CUDA validation below initializes CUDA in this process, so workers must
+    # spawn rather than fork it (also the pinned vLLM CLI's default).
+    os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
+    os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    # Import vLLM first so its env_override runs before provenance imports Torch.
+    # Keep heavy imports inside main: multiprocessing spawn reimports this script.
+    from vllm import SamplingParams
+    from ctrlg_alfworld.prompts import PROMPT_FORMAT
+    from ctrlg_alfworld.provenance import artifact_sha256, runtime_versions
+    from ctrlg_alfworld.vllm_guidance import VLLM_VERSION
+
     version = importlib.metadata.version("vllm")
     if version != VLLM_VERSION:
         parser.error(f"Install vllm=={VLLM_VERSION}; found {version}")
     from vllm.config import CacheConfig
     from vllm.v1.sample.logits_processor.interface import LogitsProcessor, BatchUpdate
-    from vllm import SamplingParams
     from vllm.entrypoints.openai.completion.protocol import CompletionRequest
     required = {"enable_prefix_caching", "mamba_cache_mode"}
     if not required <= set(inspect.signature(CacheConfig).parameters):
@@ -67,8 +74,6 @@ def main():
     else:
         os.environ.pop("CTRLG_HMM_PATH", None)
     os.environ["CTRLG_GUIDANCE_MEMORY_BYTES"] = str(reserve)
-    # Explicitly use the V1 runner whose processor ordering/API was checked.
-    os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
     enabled = not args.disable_prefix_caching
     mode = "align" if enabled else "none"
     command = [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve", args.model,
@@ -93,7 +98,16 @@ def main():
     destination = Path(args.manifest)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(manifest, indent=2))
-    os.execv(sys.executable, command)
+    # The pinned CLI main reads sys.argv and performs the normal CLI environment
+    # setup, argument validation and server dispatch. Reuse this interpreter's
+    # imports; vLLM still owns its necessary engine/worker processes.
+    from vllm.entrypoints.cli.main import main as vllm_main
+    launcher_argv = sys.argv
+    sys.argv = [command[2], *command[3:]]
+    try:
+        return vllm_main()
+    finally:
+        sys.argv = launcher_argv
 
 
 if __name__ == "__main__":

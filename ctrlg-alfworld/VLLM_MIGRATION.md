@@ -103,6 +103,24 @@ verification to fail clearly. Worker requests also bind HMM guidance to the
 checkpoint hash. A standalone server without this manifest cannot be advertised
 as a supported experiment configuration.
 
+The launcher calls the pinned [CLI `main()`](https://github.com/vllm-project/vllm/blob/v0.17.1/vllm/entrypoints/cli/main.py)
+in the same interpreter after validation and manifest writing. It no longer
+replaces Python with `execv`, so the API server reuses the launcher's heavy
+imports. The manifest's `command` remains the equivalent standalone CLI command,
+with the same arguments. vLLM still creates its necessary engine/worker processes;
+their imports and model loading remain part of startup.
+
+Before heavy imports, the launcher selects `VLLM_USE_V2_MODEL_RUNNER=0` and
+`VLLM_WORKER_MULTIPROC_METHOD=spawn`. It explicitly overrides an inherited `fork`
+setting because GPU-memory validation initializes CUDA in the API-server process.
+This follows the pinned [CLI's spawn default](https://github.com/vllm-project/vllm/blob/v0.17.1/vllm/entrypoints/utils.py#L147-L165)
+and avoids forking initialized CUDA. vLLM is imported before provenance/Torch so
+its [import-time environment setup](https://github.com/vllm-project/vllm/blob/v0.17.1/vllm/env_override.py)
+runs first; the runner selection precedes vLLM's environment reads and eventual
+[environment caching](https://github.com/vllm-project/vllm/blob/v0.17.1/vllm/envs.py#L1615-L1649).
+Heavy imports and validation live inside the guarded launcher `main()`, so spawned
+children can reimport the launcher without repeating validation or starting a server.
+
 `--gpu-memory-utilization` leaves memory outside vLLM's model/KV budget for HMM
 weights and guidance. The launcher checks the reserve; worker construction checks
 estimated lookahead/workspace plus retained tables and active requests against
@@ -174,6 +192,22 @@ checkpoints, so short appended turns need not produce a new reusable checkpoint
 on every step. No percentage savings is an acceptance threshold.
 
 ## Validation status
+
+The launcher startup fix has **20 focused tests** passing under Python 3.12.3,
+using mocked vLLM/Torch/CUDA APIs without loading a model:
+
+```bash
+.venv-alfworld/bin/python -m pytest -q ctrlg-alfworld/tests/test_serve_vllm.py
+```
+
+They cover same-interpreter CLI dispatch, unchanged arguments/manifests, early
+environment setup, safe spawn reimports, CLI exit propagation, and API/CUDA/memory/HMM
+validation failures. A combined local run with `test_vllm_migration.py` and
+`test_provenance.py` passed **51 tests** in 124.53 seconds, using the existing WSL
+Torch and pinned tokenizer/API environment rather than the pinned vLLM CUDA server.
+Target Slurm startup time, GPU memory and cache-benchmark
+results after this fix remain unmeasured. The cache benchmark still allows 600
+seconds for each of its three sequential server startups.
 
 CPU/reference, real-tokenizer, provenance and regression results are recorded in
 the migration report below. Full target GPU execution requires a Qwen3.5 model,
