@@ -34,7 +34,6 @@ export HF_HOME="${HF_HOME:-$WORKDIR/.hf_cache}"
 export TOKENIZERS_PARALLELISM=false
 
 MODEL=${MODEL:-Qwen/Qwen3.5-9B}
-SERVED_NAME=${SERVED_NAME:-$MODEL}
 EPISODES=${EPISODES:-3553}
 TEMPERATURE=${TEMPERATURE:-0.7}
 COLLECTION_MAX_ATTEMPTS=${COLLECTION_MAX_ATTEMPTS:-5}
@@ -59,36 +58,13 @@ if [[ "${MAX_STEPS:-50}" -ne 50 ]]; then
   OUTPUT_ARGS+=(--max_steps $MAX_STEPS)
 fi
 
-cleanup() {
-  [[ -n "${VLLM_PID:-}" ]] || return 0
-  kill "$VLLM_PID" 2>/dev/null || true
-  wait "$VLLM_PID" 2>/dev/null || true
-}
-trap cleanup EXIT
-
-vllm serve "$MODEL" \
-  --served-model-name "$SERVED_NAME" \
-  --host 127.0.0.1 \
-  --port "$PORT" \
-  --tensor-parallel-size 1 \
-  --gpu-memory-utilization 0.90 \
-  --max-model-len 16384 \
-  --gdn-prefill-backend triton \
-  >"logs/vllm_${SLURM_JOB_ID}.log" 2>&1 &
-VLLM_PID=$!
-
-for _ in $(seq 1 120); do
-  if curl -sf "http://127.0.0.1:$PORT/v1/models" >/dev/null; then
-    break
-  fi
-  kill -0 "$VLLM_PID"
-  sleep 10
-done
-curl -sf "http://127.0.0.1:$PORT/v1/models" >/dev/null
+SERVER_HMM=""
+source ctrlg-alfworld/slurm/start_vllm.sh
 
 python ctrlg-alfworld/scripts/run_rollouts.py \
   --backend vllm \
-  --model "$SERVED_NAME" \
+  --server_manifest "$SERVER_MANIFEST" \
+  --model "$MODEL" \
   --tokenizer "$MODEL" \
   --base_url "http://127.0.0.1:$PORT/v1" \
   --num_episodes "$EPISODES" \

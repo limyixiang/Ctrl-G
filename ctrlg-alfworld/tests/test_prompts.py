@@ -14,8 +14,7 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(default, build_user_prompt(**arguments, enable_thinking=True))
         self.assertIn("Use the model's native thinking mode", default)
         off = build_user_prompt(**arguments, enable_thinking=False)
-        self.assertNotIn("Use the model's native thinking mode", off)
-        self.assertNotIn("After thinking", off)
+        self.assertIn(skill, off)
         self.assertIn("Do not emit a <think> block", off)
         for enabled in (True, False):
             tokenizer = Mock()
@@ -40,7 +39,7 @@ class PromptTests(unittest.TestCase):
     def test_history_starts_with_initial_observation(self):
         history = [Step(thought="private", action="look", observation="You see a shelf 1.")]
         prompt = self.make_prompt(history)
-        self.assertLess(prompt.index("Your initial observation was"), prompt.index("Step 1: look"))
+        self.assertLess(prompt.index("Initial observation:"), prompt.index("<action>look"))
         self.assertNotIn("private", prompt)
 
     def test_condition_flag_does_not_change_prompt_bytes(self):

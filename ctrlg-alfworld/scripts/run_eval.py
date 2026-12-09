@@ -12,8 +12,9 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ctrlg_alfworld import SkillSet, run_episode
-from ctrlg_alfworld.backends import GenConfig, HFBackend
+from ctrlg_alfworld.backends import GenConfig, HFBackend, VLLMBackend
 from ctrlg_alfworld.experiment import condition_choices, get_condition
+from ctrlg_alfworld.telemetry import summarize_phase_telemetry
 from ctrlg_alfworld.prompts import PROMPT_FORMAT
 from ctrlg_alfworld.hmm_context import HMM_CONTEXT_FORMAT, HMM_SEQUENCE_FORMAT
 from ctrlg_alfworld.provenance import (
@@ -95,6 +96,9 @@ def validate_hmm_provenance(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
+    parser.add_argument("--backend", choices=["vllm", "hf"], default="vllm")
+    parser.add_argument("--base_url", default="http://localhost:8000/v1")
+    parser.add_argument("--server_manifest")
     parser.add_argument("--hmm", default=None)
     parser.add_argument("--condition", required=True, choices=condition_choices())
     parser.add_argument("--config", default=str(ROOT / "configs/config_tw.yaml"))
@@ -187,23 +191,24 @@ def main():
         max_hmm_prefix_tokens=args.max_hmm_prefix_tokens,
         hmm_context_steps=args.hmm_context_steps, max_hmm_context_tokens=args.max_hmm_context_tokens,
     )
-    backend = HFBackend(
-        args.model,
-        hmm_path=hmm_path,
-        device=args.device,
-        dtype=getattr(torch, args.dtype),
-        gen_config=generation_config,
-    )
+    backend = (VLLMBackend(args.model, base_url=args.base_url,
+        hmm_path=hmm_path, server_manifest=args.server_manifest,
+        gen_config=generation_config) if args.backend == "vllm" else
+        HFBackend(args.model, hmm_path=hmm_path, device=args.device,
+                  dtype=getattr(torch, args.dtype), gen_config=generation_config))
 
     output_directory = Path(args.out)
     output_directory.mkdir(parents=True, exist_ok=True)
     episodes_path = output_directory / f"eval_{condition.name.value}.jsonl"
     summary_path = output_directory / f"summary_{condition.name.value}.json"
+    if episodes_path.exists() or summary_path.exists():
+        parser.error("evaluation artifacts already exist; choose a fresh --out directory")
 
     per_type = defaultdict(lambda: [0, 0])
     rule_activations = Counter()
     rule_violations = Counter()
     episode_gamefiles = []
+    phase_measurements = []
     state_hmm_steps = 0
     context_truncated_steps = 0
     state_hmm_skips = Counter()
@@ -238,7 +243,7 @@ def main():
     }
 
     track_cuda_memory = (
-        str(args.device).startswith("cuda") and torch.cuda.is_available()
+        args.backend == "hf" and str(args.device).startswith("cuda") and torch.cuda.is_available()
     )
     with open(episodes_path, "w") as output_file:
         for episode_index in range(args.num_episodes):
@@ -253,6 +258,7 @@ def main():
                 greedy_head=not args.sample_head,
                 verbose=args.verbose,
             )
+            phase_measurements.extend(step.phase_telemetry for step in record.steps)
             output_file.write(json.dumps(record.to_dict()) + "\n")
             output_file.flush()
             episode_gamefiles.append(record.gamefile)
@@ -325,6 +331,11 @@ def main():
         "model": args.model,
         "tokenizer": args.model,
         "prompt_format": PROMPT_FORMAT,
+        "backend": args.backend,
+        "server_runtime": backend.runtime_info if args.backend == "vllm" else None,
+        "sampling_defaults": backend.sampling_defaults if args.backend == "vllm" else None,
+        "cache_verification": backend.cache_verification if args.backend == "vllm" else None,
+        "phase_telemetry": summarize_phase_telemetry(phase_measurements),
         "hmm": hmm_path,
         "enable_thinking": generation_config.enable_thinking,
         "hmm_sha256": artifact_sha256(hmm_path) if hmm_path else None,

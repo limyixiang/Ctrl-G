@@ -30,6 +30,8 @@ BATCH_SIZE=${BATCH_SIZE:-32}
 SEED=${SEED:-42}
 SAVE_PER_STEP=${SAVE_PER_STEP:-8}
 DATASET=alfworld_actions
+export PYTHONPATH="$WORKDIR/ctrlg-alfworld/src:$WORKDIR${PYTHONPATH:+:$PYTHONPATH}"
+python -c 'import json,sys; from ctrlg_alfworld.prompts import PROMPT_FORMAT; m=json.load(open(sys.argv[1])); assert m.get("prompt_format")==PROMPT_FORMAT, "old/mixed prompt_format: rebuild training data"' "$DATA_DIR/${DATASET}.metadata.json"
 mkdir -p "$OUTPUT"
 
 if [[ ! "$RESUME_CHECKPOINT" =~ ^[0-9]+$ ]]; then

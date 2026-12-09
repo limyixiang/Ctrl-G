@@ -35,7 +35,7 @@ class EvalRoutingTests(unittest.TestCase):
             "selection_policy": "all_observed_attempts",
             "model": "model-a",
             "tokenizer": "model-a",
-            "prompt_format": "state_with_persistent_history_no_oracle_v1",
+            "prompt_format": "canonical_action_observation_v2",
         }
 
     def test_prompt_condition_uses_no_hmm(self):
@@ -161,9 +161,13 @@ class EvalRoutingTests(unittest.TestCase):
                     str(ROOT / "scripts/run_eval.py"), "--model", "model-a",
                     "--hmm", directory, "--condition", condition,
                     "--config", str(config), "--out", directory,
-                    "--num_episodes", "0", "--device", "cpu", "--allow-skills-mismatch",
+                    "--backend", "hf", "--num_episodes", "0", "--device", "cpu", "--allow-skills-mismatch",
                     *([] if enabled else ["--thinking", "off"]),
                 ]), patch.object(run_eval, "HFBackend"), patch.object(run_eval, "runtime_versions", return_value={}):
+                    for old_result in root.glob("summary_*.json"):
+                        old_result.unlink()
+                    for old_result in root.glob("eval_*.jsonl"):
+                        old_result.unlink()
                     run_eval.main()
                     summary = json.loads((root / f"summary_{condition}.json").read_text())
                     self.assertTrue(summary["allow_skills_mismatch"])

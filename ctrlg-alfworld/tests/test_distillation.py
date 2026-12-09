@@ -31,7 +31,7 @@ def make_record(use_state, marker):
         "skills_sha256": "skills",
         "model": "model",
         "tokenizer": "model",
-        "prompt_format": "state_with_persistent_history_no_oracle_v1",
+        "prompt_format": "canonical_action_observation_v2",
         "state_max_attempts": 5,
         "state_retry_temperature": 0.2,
         "prompt_token_ids": [1, 2],

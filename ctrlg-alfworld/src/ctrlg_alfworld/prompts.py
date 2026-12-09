@@ -1,10 +1,9 @@
 from dataclasses import dataclass
-from pathlib import Path
 
 ACTION_OPEN, ACTION_CLOSE = "<action>", "</action>"
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
 STATE_OPEN, STATE_CLOSE = "<state>", "</state>"
-PROMPT_FORMAT = "state_with_persistent_history_no_oracle_v1"
+PROMPT_FORMAT = "canonical_action_observation_v2"
 
 SYSTEM_INSTRUCTION = "You are an expert agent operating in the ALFRED Embodied Environment."
 
@@ -13,14 +12,6 @@ Below is a skill document with learned strategies. Use these guidelines to infor
 
 {skill_content}
 """
-
-ROOT = Path(__file__).resolve().parents[2]
-TEMPLATED_OBS_NO_HIST_PATH = str(ROOT / "templates/rollout_no_history.md")
-TEMPLATED_OBS_WITH_HIST_PATH = str(ROOT / "templates/rollout_with_history.md")
-
-def _load_md(path: str):
-    with open(path) as f:
-        return f.read()
 
 @dataclass
 class Step:
@@ -45,61 +36,78 @@ def build_user_prompt(
     experimental conditions therefore receive byte-identical skill and prompt
     content for an identical trajectory.
 
-    Native thinking is controlled by :func:`render_prompt`. With thinking off,
-    render the shipped skill's output instructions without requesting thoughts.
-    The source skill bytes (and their provenance hash) remain unchanged.
+    Native thinking is controlled by the generation suffix. The raw skill
+    document and its provenance hash remain unchanged in both thinking modes.
 
     ``initial_observation`` is kept separate from ``obs_history`` because each
     :class:`Step` stores the observation produced *after* its action. Including
     it explicitly preserves the complete trajectory on subsequent turns.
     """
     parts = []
-    if not enable_thinking:
-        skill_content = skill_content.replace(
-            "Use the model's native thinking mode, then ", "Directly emit "
-        ).replace(
-            "Use the model's native thinking mode. After thinking, emit ",
-            "Directly emit ",
-        )
     skill = SKILL_TEMPLATE.format(skill_content=skill_content)
     parts.append(skill)
 
-    action_history = []
-    for idx, h in enumerate(obs_history):
-        action_history.append(f"Step {idx+1}: {h.action.strip()}")
-        action_history.append(f"\t> {h.observation.strip()}")
-    action_history = "\n".join(action_history)
-
-    state_instruction = ""
-    if not enable_thinking:
-        blocks = (
-            f"one {STATE_OPEN}...{STATE_CLOSE} block followed by "
-            if use_state else ""
-        )
-        state_instruction = (
-            f"Directly emit {blocks}one {ACTION_OPEN}...{ACTION_CLOSE} block. "
-            "Do not emit a <think> block or reasoning prose."
-        )
-
-    if len(obs_history) > 0:
-        obs_template = _load_md(TEMPLATED_OBS_WITH_HIST_PATH)
-    else:
-        obs_template = _load_md(TEMPLATED_OBS_NO_HIST_PATH)
-    obs_template = obs_template.format(
-        task_description=task_description,
-        initial_observation=initial_observation,
-        step_count=len(obs_history),
-        history_length=len(obs_history),
-        action_history=action_history,
-        current_step=len(obs_history)+1,
-        current_observation=current_observation,
-        state_instruction=state_instruction,
-        action_open=ACTION_OPEN,
-        action_close=ACTION_CLOSE
+    parts.append(
+        "Use only the task and observed trajectory. At each decision emit "
+        "a <state>...</state> block followed by an <action>...</action> block. "
+        + ("Use native thinking before the state. " if enable_thinking else
+           "Do not emit a <think> block or reasoning prose. ")
+        + "Only executed actions and environment feedback are retained.\n"
+        + f"Task: {task_description}\nInitial observation:\n{initial_observation}"
     )
-    parts.append(obs_template)
+    for h in obs_history:
+        parts.append(f"{ACTION_OPEN}{h.action}{ACTION_CLOSE}\nObservation:\n{h.observation}")
 
     return "\n".join(parts)
+
+
+class EpisodeHistory:
+    """Append-only rendered chat, with a disposable generation continuation.
+
+    Retain the canonical rendered chat, checking candidate appended messages
+    against the complete template and actual tokenizer IDs before committing.
+    This also rejects templates that rewrite prior assistant turns. No generated
+    thought/state is ever passed back through the chat template.
+    """
+
+    def __init__(self, tokenizer, skill_content, task_description,
+                 initial_observation, *, enable_thinking=True):
+        self.tokenizer = tokenizer
+        self.enable_thinking = enable_thinking
+        self.messages = [
+            {"role": "system", "content": SYSTEM_INSTRUCTION},
+            {"role": "user", "content": build_user_prompt(
+                skill_content, task_description, initial_observation,
+                initial_observation, [], use_state=True,
+                enable_thinking=enable_thinking)},
+        ]
+        self.text = self._render(self.messages, generation=False)
+        self.token_ids = self._encode(self.text)
+
+    def _encode(self, text):
+        return self.tokenizer.encode(text, add_special_tokens=False)
+
+    def _render(self, messages, *, generation):
+        return self.tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=generation,
+            enable_thinking=self.enable_thinking)
+
+    def prompt(self):
+        prompt = self._render(self.messages, generation=True)
+        if not prompt.startswith(self.text) or self._encode(prompt)[:len(self.token_ids)] != self.token_ids:
+            raise ValueError("chat template/tokenizer rewrites the canonical generation boundary")
+        return prompt
+
+    def commit(self, executed_action, observation):
+        messages = self.messages + [
+            {"role": "assistant", "content": f"{ACTION_OPEN}{executed_action}{ACTION_CLOSE}"},
+            {"role": "user", "content": f"Observation:\n{observation}"},
+        ]
+        text = self._render(messages, generation=False)
+        ids = self._encode(text)
+        if not text.startswith(self.text) or ids[:len(self.token_ids)] != self.token_ids:
+            raise ValueError("chat template/tokenizer rewrites committed canonical history")
+        self.messages, self.text, self.token_ids = messages, text, ids
 
 
 def render_prompt(

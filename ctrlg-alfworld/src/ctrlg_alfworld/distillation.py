@@ -143,6 +143,8 @@ def load_eligible_records(
             if not line.strip():
                 continue
             record = json.loads(line)
+            if record.get("prompt_format") != PROMPT_FORMAT:
+                raise ValueError(f"{path}:{line_number} requires prompt_format {PROMPT_FORMAT!r}; recollect old/mixed data")
             if selected_actions is not None:
                 missing_key_fields = [
                     field
@@ -324,6 +326,8 @@ def build_contextual_records(tokenizer, records, history_path, *, k=1, max_token
             if not line.strip():
                 continue
             episode = json.loads(line)
+            if not isinstance(episode, dict) or episode.get("prompt_format") != PROMPT_FORMAT:
+                raise ValueError(f"{history_path}:{line_number} old/mixed prompt_format in observable history")
             required = ("episode", "gamefile", "task_description", "initial_observation", "steps")
             if not isinstance(episode, dict) or any(key not in episode for key in required):
                 raise ValueError(f"{history_path}:{line_number} is missing observable episode history")

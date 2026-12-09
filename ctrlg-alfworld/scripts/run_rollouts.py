@@ -30,10 +30,8 @@ from ctrlg_alfworld.backends import (
 )
 from ctrlg_alfworld.prompts import (
     PROMPT_FORMAT,
-    SYSTEM_INSTRUCTION,
+    EpisodeHistory,
     Step,
-    build_user_prompt,
-    render_prompt,
     task_key_from_gamefile,
 )
 from ctrlg_alfworld.provenance import (
@@ -80,6 +78,8 @@ RESUME_COMPATIBILITY_FIELDS = (
     "history_format",
     "config_sha256",
     "skills_sha256",
+    "server_runtime",
+    "sampling_defaults",
 )
 
 
@@ -166,7 +166,15 @@ def validate_resume_metadata(existing: dict, expected: dict) -> None:
     for field in RESUME_COMPATIBILITY_FIELDS:
         # Collections predating the toggle always used native thinking.
         default = True if field == "enable_thinking" else None
-        if existing.get(field, default) != expected.get(field, default):
+        previous, requested = existing.get(field, default), expected.get(field, default)
+        if field == "server_runtime":
+            # A new Slurm job changes port/command paths and cache capacity;
+            # compare stable configuration, retaining each full manifest below.
+            def stable(value):
+                return {key: item for key, item in value.items()
+                        if key not in ("command", "effective_cache_configuration")} if isinstance(value, dict) else value
+            previous, requested = stable(previous), stable(requested)
+        if previous != requested:
             mismatches.append(
                 f"{field}: existing={existing.get(field, default)!r}, "
                 f"requested={expected.get(field, default)!r}"
@@ -339,6 +347,21 @@ def state_retry_metrics(counts: Counter, *, completed_episodes: int) -> dict:
         "recovery_rate": recovered / max(retried, 1),
         "exhausted_episode_rate": exhausted / max(completed_episodes, 1),
     }
+
+
+def validate_artifact_prompt_formats(*paths):
+    """Check every complete record, including rejected/uncommitted attempts."""
+    for path in paths:
+        with open(path, "rb") as source:
+            for number, line in enumerate(source, 1):
+                if not line.endswith(b"\n"):
+                    break  # Recovery owns a torn final write.
+                try:
+                    record = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue  # Existing recovery reports malformed complete lines.
+                if not isinstance(record, dict) or record.get("prompt_format") != PROMPT_FORMAT:
+                    raise ValueError(f"{path}:{number} old/mixed prompt_format; recollect rather than relabel")
 
 
 def recover_resume_state(
@@ -677,6 +700,7 @@ def main():
     parser.add_argument("--model", default="Qwen/Qwen3.5-9B")
     parser.add_argument("--backend", choices=["hf", "vllm"], default="vllm")
     parser.add_argument("--base_url", default="http://localhost:8000/v1")
+    parser.add_argument("--server_manifest", default=None)
     parser.add_argument("--tokenizer", default=None)
     parser.add_argument("--config", default=str(ROOT / "configs/config_tw.yaml"))
     parser.add_argument("--skills", default=str(ROOT / "templates/SKILLS.md"))
@@ -776,6 +800,8 @@ def main():
             base_url=args.base_url,
             tokenizer_path=args.tokenizer,
             gen_config=generation_config,
+            server_manifest=args.server_manifest,
+            collection_sampling=True,
         )
     else:
         backend = HFBackend(
@@ -831,12 +857,16 @@ def main():
         "git_revision": git_revision(ROOT.parent),
         "source_tree_sha256": source_tree_sha256(ROOT),
         "runtime": runtime_versions(),
+        "server_runtime": backend.runtime_info if args.backend == "vllm" else None,
+        "sampling_defaults": backend.sampling_defaults if args.backend == "vllm" else None,
+        "cache_verification": backend.cache_verification if args.backend == "vllm" else None,
     }
     if args.resume:
         try:
             with open(metadata_path, encoding="utf-8") as metadata_file:
                 existing_metadata = json.load(metadata_file)
             validate_resume_metadata(existing_metadata, metadata)
+            validate_artifact_prompt_formats(samples_path, episodes_path, history_path)
             (
                 start_episode,
                 sample_count,
@@ -862,6 +892,8 @@ def main():
                 "generation settings, config, and skills still match",
                 file=sys.stderr,
             )
+        resumed_server_runtime = metadata.get("server_runtime")
+        resumed_cache_verification = metadata.get("cache_verification")
         metadata = existing_metadata
         metadata.setdefault("enable_thinking", True)
         metadata["resume_count"] = int(metadata.get("resume_count", 0)) + 1
@@ -873,6 +905,8 @@ def main():
                 "source_tree_sha256": source_tree_sha256(ROOT),
                 "runtime": runtime_versions(),
                 "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+                "server_runtime": resumed_server_runtime,
+                "cache_verification": resumed_cache_verification,
             }
         )
         if start_episode and start_episode < args.num_episodes:
@@ -932,6 +966,9 @@ def main():
             task_key = task_key_from_gamefile(gamefile)
             observation = initial_observation
             history: list[Step] = []
+            canonical = EpisodeHistory(backend.tokenizer, skillset.raw_markdown,
+                task_description, initial_observation,
+                enable_thinking=generation_config.enable_thinking)
             history_audit = []
             success = False
             episode_termination_reason = None
@@ -945,19 +982,7 @@ def main():
                 sampled_turns = []
                 candidate_audit = []
                 use_state = True
-                user_prompt = build_user_prompt(
-                    skill_content=skillset.raw_markdown,
-                    task_description=task_description,
-                    initial_observation=initial_observation,
-                    current_observation=observation,
-                    obs_history=history,
-                    use_state=use_state,
-                    enable_thinking=generation_config.enable_thinking,
-                )
-                prompt_text = render_prompt(
-                    backend.tokenizer, SYSTEM_INSTRUCTION, user_prompt,
-                    enable_thinking=generation_config.enable_thinking,
-                )
+                prompt_text = canonical.prompt()
                 prompt_token_ids = backend.tokenizer.encode(
                     prompt_text, add_special_tokens=False
                 )
@@ -1068,6 +1093,8 @@ def main():
                         "thought_latency_seconds": turn.thought_latency_seconds,
                         "state_latency_seconds": turn.state_latency_seconds,
                         "action_latency_seconds": turn.action_latency_seconds,
+                        "phase_telemetry": turn.phase_telemetry,
+                        "sampling_defaults": backend.sampling_defaults if args.backend == "vllm" else None,
                     }
                     record.update(span)
                     record.update(collection_max_attempts=args.collection_max_attempts)
@@ -1118,6 +1145,7 @@ def main():
 
                 next_observation, _, done, info = env.step([advance_action])
                 observation = process_ob(next_observation[0])
+                canonical.commit(advance_action, observation)
                 history.append(
                     Step(
                         thought=advance_thought,
@@ -1172,6 +1200,7 @@ def main():
             samples_file.flush()
             os.fsync(samples_file.fileno())
             episode_record = {
+                "prompt_format": PROMPT_FORMAT,
                 "episode": episode_index,
                 "enable_thinking": generation_config.enable_thinking,
                 "gamefile": gamefile,
@@ -1184,6 +1213,7 @@ def main():
                 "advance_trace": advance_trace,
             }
             history_record = {
+                "prompt_format": PROMPT_FORMAT,
                 "episode": episode_index,
                 "enable_thinking": generation_config.enable_thinking,
                 "gamefile": gamefile,

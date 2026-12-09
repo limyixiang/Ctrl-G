@@ -54,7 +54,16 @@ if [[ "$CONDITION" == "state_ctrlg" ]]; then
   HMM_ARGS=(--hmm "$HMM")
 fi
 
+SERVER_HMM=""
+if [[ "$CONDITION" == "state_ctrlg" ]]; then
+  SERVER_HMM="${HMM_ARGS[1]}"
+fi
+source ctrlg-alfworld/slurm/start_vllm.sh
+
 python ctrlg-alfworld/scripts/run_eval.py \
+  --backend vllm \
+  --base_url "http://127.0.0.1:$PORT/v1" \
+  --server_manifest "$SERVER_MANIFEST" \
   --model "$MODEL" \
   --condition "$CONDITION" \
   --thinking "$THINKING" \

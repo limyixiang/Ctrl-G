@@ -15,7 +15,7 @@ class CharacterTokenizer:
         return [ord(character) for character in text]
 
     def apply_chat_template(self, messages, tokenize, add_generation_prompt, enable_thinking):
-        return "\n".join(message["content"] for message in messages) + ("\n<think>" if enable_thinking else "")
+        return "\n".join(message["content"] for message in messages) + ("\n<think>" if enable_thinking and add_generation_prompt else "")
 
 
 STATE = (
@@ -99,7 +99,8 @@ class AgentLoopTests(unittest.TestCase):
             self.assertTrue(episode.steps[0].parse_ok)
             self.assertEqual(episode.steps[0].thought, "")
             prompt = backend.prompt_texts[0]
-            self.assertNotIn("Use the model's native thinking mode", prompt)
+            self.assertIn(self.skills.raw_markdown, prompt)
+            self.assertIn("Do not emit a <think> block", prompt)
             self.assertFalse(prompt.endswith("<think>"))
             prompts.append(prompt)
         self.assertEqual(len(set(prompts)), 1)

@@ -1,4 +1,4 @@
-"""Explicit HMM evidence, independent of the unchanged LLM prompt."""
+"""Explicit HMM evidence, independent of LLM history serialization."""
 
 from dataclasses import dataclass
 import json

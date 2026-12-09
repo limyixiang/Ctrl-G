@@ -56,7 +56,7 @@ def test_retries_are_saved_and_resume_preserves_nonempty_rejected_attempts(
     class ThinkingTokenizer(Tokenizer):
         def apply_chat_template(self, messages, **kwargs):
             assert kwargs["enable_thinking"] is enable_thinking
-            return "\n".join(m["content"] for m in messages) + ("\n<think>" if enable_thinking else "")
+            return "\n".join(m["content"] for m in messages) + ("\n<think>" if enable_thinking and kwargs["add_generation_prompt"] else "")
     class Backend(BaseBackend):
         def __init__(self, model, *, gen_config, **kwargs):
             self.tokenizer = ThinkingTokenizer()
@@ -96,6 +96,14 @@ def test_retries_are_saved_and_resume_preserves_nonempty_rejected_attempts(
         collector.main()
     samples = [json.loads(line) for line in (tmp_path/"samples.jsonl").read_text().splitlines()]
     assert len(samples) == (3 if exhausted else 4)
+    assert len({s["prompt_text"] for s in samples[:3]}) == 1
+    if not exhausted:
+        later = samples[3]["prompt_text"]
+        assert "<action>take cup 1 from table 1</action>" in later
+        assert "Nothing happens." in later
+        assert "bad action" not in later and "malformed" not in later
+        assert "reason</think>" not in later
+
     assert [s["selected_for_execution"] for s in samples] == ([False]*3 if exhausted else [False,False,True,True])
     assert all("hmm_context_token_ids" not in s and "hmm_context_steps" not in s for s in samples)
     metadata = json.loads((tmp_path/"metadata.json").read_text())

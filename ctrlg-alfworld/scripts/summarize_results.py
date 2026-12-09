@@ -24,6 +24,7 @@ from statistics import mean, median
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ctrlg_alfworld.experiment import condition_choices, get_condition
+from ctrlg_alfworld.telemetry import summarize_phase_telemetry
 from ctrlg_alfworld.prompts import PROMPT_FORMAT
 from ctrlg_alfworld.hmm_context import HMM_CONTEXT_FORMAT, HMM_SEQUENCE_FORMAT
 
@@ -38,7 +39,7 @@ GRID_ARMS = {
 
 
 COMPARABILITY_FIELDS = (
-    "model", "tokenizer", "prompt_format", "split", "seed", "max_steps", "beam_size", "max_thought_tokens",
+    "backend", "sampling_defaults", "model", "tokenizer", "prompt_format", "split", "seed", "max_steps", "beam_size", "max_thought_tokens",
     "hmm_sequence_format", "hmm_context_format", "hmm_context_steps", "max_hmm_context_tokens",
     "max_state_tokens",
     "max_action_tokens", "min_action_tokens", "temperature",
@@ -122,6 +123,8 @@ def load_episodes(path: Path, summary: dict) -> list[dict] | None:
                 raise ValueError(f"{location}: expected an episode with boolean success")
             if not isinstance(episode.get("gamefile"), str) or not isinstance(episode.get("task_key"), str):
                 raise ValueError(f"{location}: expected gamefile and task_key strings")
+            if episode.get("prompt_format") != PROMPT_FORMAT:
+                raise ValueError(f"{location}: old/mixed prompt_format; do not relabel existing results")
             steps = episode.get("steps")
             if not isinstance(steps, list) or any(not isinstance(step, dict) for step in steps):
                 raise ValueError(f"{location}: expected a list of step objects")
@@ -149,7 +152,7 @@ def load_episodes(path: Path, summary: dict) -> list[dict] | None:
                 **{field: episode[field] for field in ("gamefile", "task_key", "success", "num_steps")},
                 "steps": [
                     {field: step[field] for field in RESOURCE_FIELDS + (
-                        "action_was_admissible", "policy_fallback_reason",
+                        "action_was_admissible", "policy_fallback_reason", "phase_telemetry",
                     ) if field in step}
                     for step in steps
                 ],
@@ -272,6 +275,7 @@ def summarize_condition(summary: dict, episodes: list[dict] | None) -> dict:
         metrics.update(episode_totals(episodes))
     add_averages(metrics)
     result = {field: metrics[field] for field in METRIC_NAMES if field in metrics}
+    result["phase_telemetry"] = (summarize_phase_telemetry([step.get("phase_telemetry") for episode in episodes for step in episode["steps"]]) if episodes is not None else summary.get("phase_telemetry"))
     result["episode_details_available"] = episodes is not None
     result["episode_statistics"] = (
         summarize_episodes(episodes, summary["max_steps"]) if episodes is not None else None
@@ -368,6 +372,15 @@ def validate_comparable(
         expected = get_condition(condition)
         if candidate["prompt_format"] != PROMPT_FORMAT:
             problems.append(f"{condition}: expected prompt_format {PROMPT_FORMAT!r}")
+        if candidate.get("backend") == "vllm":
+            runtime = candidate.get("server_runtime") or {}
+            from ctrlg_alfworld.vllm_guidance import VLLM_VERSION
+            if runtime.get("vllm_version") != VLLM_VERSION or not runtime.get("enable_prefix_caching"):
+                problems.append(f"{condition}: vLLM runtime/cache provenance is incompatible")
+            baseline_runtime = baseline.get("server_runtime") or {}
+            for key in ("model", "vllm_version", "mamba_cache_mode", "max_model_len", "tensor_parallel_size", "async_scheduling"):
+                if runtime.get(key) != baseline_runtime.get(key):
+                    problems.append(f"{condition}: server runtime {key} differs from state_prompt")
         expected_factors = {
             "use_state": True,
             "use_state_dfa": expected.use_state_dfa,

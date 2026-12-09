@@ -203,6 +203,10 @@ class LookaheadRangeTests(unittest.TestCase):
         hmm = HMM(hidden, vocab_size, eos_token_id=0).cuda()
         dfa = DFAModel(graph, vocab_size, dense_token_mask=False).cuda()
         torch.cuda.synchronize()
+        # Exclude one-time CUDA/BLAS workspace initialization from the lookahead peak.
+        warmup = ConstraintLogitsProcessor(hmm, dfa, 1, 1, prompt_ids=[])
+        del warmup
+        torch.cuda.synchronize()
         baseline = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
         processor = ConstraintLogitsProcessor(hmm, dfa, 1, 512, prompt_ids=[])

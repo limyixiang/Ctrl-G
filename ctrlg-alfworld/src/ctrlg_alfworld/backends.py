@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import time
 from collections import OrderedDict
@@ -43,6 +44,49 @@ from .skills import SkillSet
 torch.backends.cuda.enable_cudnn_sdp(False)
 
 ACTION_DFA_CACHE_SIZE = 4
+
+
+class ExactPrompt(str):
+    """Completion text with the exact, already selected continuation tokens."""
+    def __new__(cls, text, token_ids):
+        value = super().__new__(cls, text)
+        value.token_ids = list(token_ids)
+        return value
+
+
+def load_generation_defaults(model_name_or_path):
+    """Use HF's configuration precedence even without generation_config.json.
+
+    Qwen3.5 is implemented inside the pinned vLLM release, whose Transformers
+    version need not know that model class. Generic nested config containers let
+    HF's own from_model_config algorithm extract the same generation settings.
+    Missing files permit this path; authentication/network errors still surface.
+    """
+    from pathlib import Path
+    from transformers import GenerationConfig, PretrainedConfig
+    from transformers.utils import cached_file
+    path = cached_file(model_name_or_path, "generation_config.json",
+                       _raise_exceptions_for_missing_entries=False)
+    if path is not None:
+        return GenerationConfig.from_dict(json.loads(Path(path).read_text()))
+    config_path = cached_file(model_name_or_path, "config.json")
+    value = json.loads(Path(config_path).read_text())
+    nested = {key: value.pop(key) for key in ("text_config", "decoder", "generator")
+              if isinstance(value.get(key), dict)}
+    config = PretrainedConfig(**value)
+    for key, child in nested.items():
+        setattr(config, key, PretrainedConfig(**child))
+    return GenerationConfig.from_model_config(config)
+
+
+def sampling_defaults_for_reference(defaults, *, collection_sampling=False):
+    # vLLM's auto server applies only HF's non-default generation fields on
+    # top of neutral vLLM defaults. HF generate uses the complete HF defaults.
+    values = defaults.to_diff_dict() if collection_sampling else defaults.to_dict()
+    return {"top_k": values.get("top_k", -1) or -1,
+            "top_p": values.get("top_p", 1.0), "min_p": values.get("min_p") or 0.0,
+            "repetition_penalty": values.get("repetition_penalty", 1.0),
+            "reference": "vllm_collection" if collection_sampling else "hf_evaluation"}
 
 
 def _synchronize_if_cuda(device) -> None:
@@ -149,9 +193,7 @@ def _crop_chunk_at_stop(tokenizer, token_ids: list[int], stop_strings) -> tuple[
 class BaseBackend:
     """Shared unconstrained sampling and turn parsing.
 
-    HF and vLLM both expose the same generated-token record. Constrained
-    generation is intentionally implemented only by :class:`HFBackend`, where
-    Ctrl-G can access logits in-process.
+    HF and vLLM expose the same generated-token record and policy orchestration.
     """
 
     def _generate_until(
@@ -162,6 +204,12 @@ class BaseBackend:
         temperature: float | None = None,
     ) -> GeneratedChunk:
         raise NotImplementedError
+
+    def _prompt_ids(self, prompt):
+        return list(prompt.token_ids) if isinstance(prompt, ExactPrompt) else self.tokenizer.encode(prompt, add_special_tokens=False)
+
+    def _prompt_tensor(self, prompt):
+        return torch.tensor([self._prompt_ids(prompt)], dtype=torch.long, device=self.device)
 
     def _generate_thought(self, prompt_text: str, temperature=None) -> GeneratedChunk:
         if not self.cfg.enable_thinking:
@@ -248,16 +296,30 @@ class BaseBackend:
             hmm_observed_head_end=hmm_observed_head_end,
         )
 
+    def _extend_prompt(self, prompt, text, token_ids=None):
+        ids = list(prompt.token_ids) if isinstance(prompt, ExactPrompt) else self.tokenizer.encode(prompt, add_special_tokens=False)
+        suffix = (list(token_ids) if token_ids is not None else
+                  tokenize_fixed_suffix(self.tokenizer, ids, text))
+        result = ExactPrompt(str(prompt) + text, ids + suffix)
+        if self.tokenizer.decode(result.token_ids, skip_special_tokens=False) != result:
+            raise ValueError("phase continuation tokens do not match the completion prompt")
+        return result
+
+    def _state_prompt(self, prompt, thought):
+        result = self._extend_prompt(prompt, thought.text, thought.token_ids)
+        if not thought.stop_found:
+            result = self._extend_prompt(result, THINK_CLOSE)
+        return self._extend_prompt(result, STATE_OPEN)
+
     def _generate_head(
         self, prompt_text: str, *, use_state: bool, greedy: bool
     ) -> HeadGeneration:
         temperature = None if greedy else self.cfg.rollout_temperature
         thought = self._generate_thought(prompt_text, temperature)
-        thought_text = thought.text + (THINK_CLOSE if not thought.stop_found else "")
         state = None
         if use_state:
             state = self._generate_until(
-                prompt_text + thought_text + STATE_OPEN,
+                self._state_prompt(prompt_text, thought),
                 [STATE_CLOSE],
                 self.cfg.max_state_tokens,
                 temperature,
@@ -272,7 +334,7 @@ class BaseBackend:
         head = self._generate_head(
             prompt_text, use_state=use_state, greedy=greedy
         )
-        action_prompt = prompt_text + head.chunk.text
+        action_prompt = self._extend_prompt(prompt_text, head.chunk.text, head.chunk.token_ids)
 
         temperature = None if greedy else self.cfg.rollout_temperature
         tail = (self._generate_evaluation_action(action_prompt) if evaluation else
@@ -394,6 +456,9 @@ class BaseBackend:
             ),
             hmm_target_start_in_head=head.hmm_target_start,
             sampled_head_tokens=len(head.thought_chunk.token_ids) + (len(head.state_chunk.token_ids) if head.state_chunk else 0),
+            phase_telemetry={"thought": head.thought_chunk.telemetry or None,
+                             "state": (head.state_chunk.telemetry or None) if head.state_chunk else None,
+                             "action": tail.telemetry or None},
         )
 
     def generate_turns_training(self, prompt_text, skillset, task_key, *, count,
@@ -414,13 +479,12 @@ class BaseBackend:
             thought = (sample(prompt_text, [THINK_CLOSE], self.cfg.max_thought_tokens,
                               None, "thought") if self.cfg.enable_thinking
                        else self._generate_thought(prompt_text))
-            thought_text = thought.text + (THINK_CLOSE if not thought.stop_found else "")
-            state = sample(prompt_text + thought_text + STATE_OPEN, [STATE_CLOSE],
+            state = sample(self._state_prompt(prompt_text, thought), [STATE_CLOSE],
                            self.cfg.max_state_tokens, self.cfg.rollout_temperature, "state")
             head = self._assemble_head(thought, state, use_state=True)
             # A synthetic closer allows an action draw after a censored state.
             # _assemble_unconstrained_turn keeps the HMM target before that repair.
-            tail = sample(prompt_text + head.chunk.text, [ACTION_CLOSE],
+            tail = sample(self._extend_prompt(prompt_text, head.chunk.text, head.chunk.token_ids), [ACTION_CLOSE],
                           self.cfg.max_action_tokens, self.cfg.rollout_temperature, "action")
             turn = self._assemble_unconstrained_turn(
                 head, tail, use_state=True, head_seed=seeds.get("thought"),
@@ -475,9 +539,7 @@ class HFBackend(BaseBackend):
     ) -> GeneratedChunk:
         from transformers import StoppingCriteriaList
 
-        prompt_ids = self.tokenizer.encode(
-            prompt_text, add_special_tokens=False, return_tensors="pt"
-        ).to(self.device)
+        prompt_ids = self._prompt_tensor(prompt_text)
         stopper = StopOnStrings(
             stop_strings, self.tokenizer, prompt_ids.shape[1]
         )
@@ -513,7 +575,7 @@ class HFBackend(BaseBackend):
         from transformers import StoppingCriteriaList
         _synchronize_if_cuda(self.device)
         started = time.perf_counter()
-        ids = self.tokenizer.encode(prompt_text, add_special_tokens=False, return_tensors="pt").to(self.device)
+        ids = self._prompt_tensor(prompt_text)
         stopper = StopOnStrings([ACTION_CLOSE], self.tokenizer, ids.shape[1])
         with torch.no_grad():
             outputs = self.model.generate(input_ids=ids, min_new_tokens=self.cfg.min_action_tokens, max_new_tokens=self.cfg.max_action_tokens,
@@ -543,7 +605,7 @@ class HFBackend(BaseBackend):
                 terminal = self.hmm_model.beta[:, token] + matmul_a_logb(
                     self.hmm_model.alpha_exp, terminal[:, None]).squeeze(-1)
             self._state_terminal_cache[key] = terminal
-        ids = self.tokenizer.encode(prompt_text, add_special_tokens=False)
+        ids = self._prompt_ids(prompt_text)
         dfa = ctrlg.DFAModel(graph, self.vocab_size, dense_token_mask=False).to(self.device)
         prefix = list(context.token_ids) + self.tokenizer.encode(STATE_OPEN, add_special_tokens=False)
         processor = ctrlg.ConstraintLogitsProcessor(self.hmm_model, dfa, 1,
@@ -581,9 +643,7 @@ class HFBackend(BaseBackend):
 
         _synchronize_if_cuda(self.device)
         started = time.perf_counter()
-        prompt_ids = self.tokenizer.encode(
-            prompt_text, add_special_tokens=False, return_tensors="pt"
-        ).to(self.device)
+        prompt_ids = self._prompt_tensor(prompt_text)
         processor = HardDFALogitsProcessor(
             dfa_graph,
             prompt_length=prompt_ids.shape[1],
@@ -635,7 +695,7 @@ class HFBackend(BaseBackend):
         started = time.perf_counter()
         import ctrlg
 
-        prompt_ids = self.tokenizer.encode(prompt_text, add_special_tokens=False)
+        prompt_ids = self._prompt_ids(prompt_text)
         dfa_model = ctrlg.DFAModel(
             dfa_graph, self.vocab_size, dense_token_mask=False
         ).to(self.device)
@@ -716,8 +776,7 @@ class HFBackend(BaseBackend):
     ) -> HeadGeneration:
         temperature = None if greedy else self.cfg.rollout_temperature
         thought = self._generate_thought(prompt_text, temperature)
-        thought_text = thought.text + (THINK_CLOSE if not thought.stop_found else "")
-        state_prompt = prompt_text + thought_text + STATE_OPEN
+        state_prompt = self._state_prompt(prompt_text, thought)
         compile_started = time.perf_counter()
         cache_key = (
             getattr(self.tokenizer, "name_or_path", type(self.tokenizer).__name__),
@@ -767,7 +826,7 @@ class HFBackend(BaseBackend):
             hmm_context = None
         head = self._strict_head(prompt_text, skillset, task_key, greedy=greedy_head,
                                  **({"hmm_context": hmm_context} if hmm_context is not None else {}))
-        action_prompt = prompt_text + head.chunk.text
+        action_prompt = self._extend_prompt(prompt_text, head.chunk.text, head.chunk.token_ids)
         action_started = time.perf_counter()
 
         state_fields = parse_state(
@@ -907,6 +966,9 @@ class HFBackend(BaseBackend):
             policy_evaluable=policy.evaluable,
             policy_satisfied=policy_satisfied(parsed.action, policy),
             policy_fallback_reason=policy.fallback_reason,
+            phase_telemetry={"thought": head.thought_chunk.telemetry or None,
+                             "state": head.state_chunk.telemetry or None,
+                             "action": action_chunk.telemetry or None},
         )
 
     def generate_turns_training(self, prompt_text, skillset, task_key, *, count,
@@ -915,8 +977,8 @@ class HFBackend(BaseBackend):
             prompt_text, skillset, task_key, count=count, seed_context=seed_context)
 
 
-class VLLMBackend(BaseBackend):
-    """Unconstrained sampling against an OpenAI-compatible vLLM server."""
+class VLLMBackend(HFBackend):
+    """Completion requests; shared policy orchestration, worker-side guidance."""
 
     def __init__(
         self,
@@ -927,10 +989,29 @@ class VLLMBackend(BaseBackend):
         timeout: float = 600.0,
         max_retries: int = 5,
         gen_config: GenConfig | None = None,
+        hmm_path: str | None = None,
+        server_manifest: str | None = None,
+        collection_sampling: bool = False,
     ):
         from openai import OpenAI
+        import transformers
+        from packaging.version import Version
+        if not Version("4.56") <= Version(transformers.__version__) < Version("5"):
+            raise ValueError("vLLM 0.17.1 client requires transformers>=4.56,<5; install ctrlg-alfworld[vllm] in a separate environment from the HF reference")
         from transformers import AutoTokenizer
 
+        defaults = load_generation_defaults(tokenizer_path or model)
+        self.sampling_defaults = sampling_defaults_for_reference(defaults, collection_sampling=collection_sampling)
+        if collection_sampling and defaults.max_new_tokens is not None:
+            raise ValueError("vLLM collection does not support a model generation_config max_new_tokens cap; use explicit phase budgets")
+        if defaults.repetition_penalty != 1.0 or defaults.min_p not in (None, 0.0):
+            raise ValueError("vLLM reference-equivalent guidance requires repetition_penalty=1 and min_p=0")
+        unsupported = ("no_repeat_ngram_size", "bad_words_ids", "force_words_ids", "forced_bos_token_id", "forced_eos_token_id", "suppress_tokens", "begin_suppress_tokens", "sequence_bias", "exponential_decay_length_penalty", "watermarking_config", "stop_strings", "max_time", "token_healing", "constraints", "forced_decoder_ids")
+        if any(getattr(defaults, key, None) for key in unsupported):
+            raise ValueError("model generation_config contains unsupported generation processors")
+        if defaults.typical_p != 1.0 or defaults.epsilon_cutoff != 0.0 or defaults.eta_cutoff != 0.0:
+            raise ValueError("model generation_config requests unsupported sampling filters")
+        self.eos_token_ids = defaults.eos_token_id if isinstance(defaults.eos_token_id, list) else [defaults.eos_token_id]
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path or model)
         self.client = OpenAI(
             base_url=base_url,
@@ -940,6 +1021,136 @@ class VLLMBackend(BaseBackend):
         )
         self.model = model
         self.cfg = gen_config or GenConfig()
+        if self.cfg.beam_size != 1:
+            raise ValueError("vLLM guidance supports beam_size=1; use explicit --backend hf for beam search")
+        self.device = "cpu"
+        self.vocab_size = len(self.tokenizer)
+        self.hmm_model = object() if hmm_path else None  # Weights live only in workers.
+        if self.cfg.do_sample and self.cfg.temperature <= 0:
+            raise ValueError("sampled vLLM actions require a positive temperature")
+        self.runtime_info = self._validate_server(server_manifest, hmm_path)
+
+    def generate_turn(self, prompt_text, skillset, task_key, *, constrained,
+                      use_hmm=True, greedy_head=True, hmm_context=None):
+        if not greedy_head and self.cfg.rollout_temperature <= 0:
+            raise ValueError("sampled vLLM evaluation heads require a positive rollout_temperature")
+        return super().generate_turn(prompt_text, skillset, task_key,
+            constrained=constrained, use_hmm=use_hmm, greedy_head=greedy_head,
+            hmm_context=hmm_context)
+
+    def _validate_server(self, manifest_path, hmm_path):
+        from pathlib import Path
+        from .vllm_guidance import VLLM_VERSION
+        from .prompts import PROMPT_FORMAT
+        from .provenance import artifact_sha256
+        if not manifest_path:
+            raise ValueError("vLLM requires --server_manifest from scripts/serve_vllm.py")
+        manifest = json.loads(Path(manifest_path).read_text())
+        version = self.client.get("../version", cast_to=dict[str, str])["version"]
+        if version != VLLM_VERSION or manifest.get("vllm_version") != version:
+            raise ValueError(f"Ctrl-G requires verified vLLM {VLLM_VERSION}, server reports {version}")
+        if manifest.get("prompt_format") != PROMPT_FORMAT or not manifest.get("enable_prefix_caching"):
+            raise ValueError("server manifest requires current prompt format and automatic prefix caching")
+        if manifest.get("mamba_cache_mode") != "align":
+            raise ValueError("Qwen3.5 requires the verified mamba_cache_mode=align configuration")
+        if manifest.get("model") != self.model or manifest.get("tensor_parallel_size") != 1:
+            raise ValueError("server manifest model/parallelism differs from the supported single-GPU configuration")
+        if hmm_path:
+            if manifest.get("hmm_sha256") != artifact_sha256(hmm_path):
+                raise ValueError("server HMM checkpoint differs from evaluation provenance")
+            self.vocab_size = manifest["hmm_vocab_size"]
+            if manifest["hmm_eos_token_id"] != self.tokenizer.eos_token_id:
+                raise ValueError("server HMM EOS differs from tokenizer")
+        if manifest.get("processor") != "ctrlg_alfworld.vllm_guidance:CtrlGLogitsProcessor":
+            raise ValueError("server manifest does not load the required Ctrl-G worker processor")
+        # A disabled/ignored custom extension must fail before an experiment.
+        from openai import BadRequestError
+        from .vllm_guidance import WIRE_KEY
+        try:
+            self.client.completions.create(model=self.model, prompt=[self.tokenizer.eos_token_id],
+                max_tokens=1, extra_body={"vllm_xargs": {WIRE_KEY: '{"version":-1}'}})
+        except BadRequestError as exc:
+            if "unsupported Ctrl-G guidance request" not in str(exc):
+                raise ValueError("server worker capability check failed") from exc
+        else:
+            raise ValueError("server ignored Ctrl-G guidance; launch scripts/serve_vllm.py")
+        probe = "Check reusable hybrid cache checkpoints. " * 512
+        self._generate_until(probe, [], 1)
+        verified = self._generate_until(probe, [], 1)
+        self.cache_verification = verified.telemetry
+        cached = verified.telemetry["cached_input_tokens"]
+        if cached is None or cached <= 0:
+            raise ValueError("No reusable prefix-cache checkpoint verified; inspect hybrid cache configuration and token telemetry")
+        try:
+            metrics = self.client.get("../metrics", cast_to=str)
+            manifest["effective_cache_configuration"] = next(
+                (line for line in metrics.splitlines() if line.startswith("vllm:cache_config_info{")), None)
+        except Exception:
+            manifest["effective_cache_configuration"] = None
+        return manifest
+
+    def _generate_evaluation_action(self, prompt_text):
+        return self._generate_until(prompt_text, [ACTION_CLOSE], self.cfg.max_action_tokens,
+            self.cfg.temperature if self.cfg.do_sample else None,
+            min_tokens=self.cfg.min_action_tokens)
+
+    def _guidance(self, graph, phase, minimum, maximum, **extra):
+        from .vllm_guidance import graph_to_wire
+        if extra.get("hmm_prefix") is not None:
+            extra["hmm_sha256"] = getattr(self, "runtime_info", {}).get("hmm_sha256")
+        return dict(version=2, graph=graph_to_wire(graph), phase=phase,
+                    minimum=minimum, maximum=maximum,
+                    eos_token_id=self.tokenizer.eos_token_id, **extra)
+
+    def _generate_dfa_span(self, prompt_text, dfa_graph, *, stop_string,
+                           max_new_tokens, sample=False, temperature=None,
+                           beam_size=None, min_new_tokens=0):
+        if beam_size not in (None, 1):
+            raise ValueError("vLLM guidance requires beam_size=1")
+        spec = self._guidance(dfa_graph, "state" if stop_string == STATE_CLOSE else "action",
+                              min_new_tokens, max_new_tokens)
+        result = self._generate_until(prompt_text, [stop_string], max_new_tokens,
+            (self.cfg.temperature if temperature is None else temperature) if sample else None,
+            guidance=spec, min_tokens=min_new_tokens)
+        if not result.stop_found or not dfa_accepts(dfa_graph, result.token_ids):
+            raise RuntimeError("vLLM hard mask did not produce an accepted span within budget")
+        return result
+
+    def _generate_state_hmm_span(self, prompt_text, graph, context, skillset, *, greedy):
+        from .vllm_guidance import graph_to_wire
+        if not hasattr(self, "_generic_action_graph"):
+            self._generic_action_graph = {}
+        key = skillset.content_sha256
+        if key not in self._generic_action_graph:
+            self._generic_action_graph[key] = lift_character_fsm(
+                regex_fsm(action_span_pattern(skillset)), self.tokenizer, self.vocab_size)
+        prefix = list(context.token_ids) + self.tokenizer.encode(STATE_OPEN, add_special_tokens=False)
+        spec = self._guidance(graph, "state", 1, self.cfg.max_state_tokens,
+            hmm_prefix=prefix, generic_action_graph=graph_to_wire(self._generic_action_graph[key]),
+            action_minimum=self.cfg.min_action_tokens, action_maximum=self.cfg.max_action_tokens,
+            action_open_ids=self.tokenizer.encode(ACTION_OPEN, add_special_tokens=False))
+        result = self._generate_until(prompt_text, [STATE_CLOSE], self.cfg.max_state_tokens,
+            None if greedy else self.cfg.rollout_temperature, guidance=spec)
+        if not result.stop_found or not dfa_accepts(graph, result.token_ids):
+            raise RuntimeError("vLLM Ctrl-G did not complete an accepted state within budget")
+        return result
+
+    def _generate_hmm_span(self, prompt_text, dfa_graph, prefix_ids):
+        spec = self._guidance(dfa_graph, "action", self.cfg.min_action_tokens,
+            self.cfg.max_action_tokens, hmm_prefix=prefix_ids, terminal_eos=True)
+        # Unlike mask/prompt, Ctrl-G samples its terminal EOS after the closer.
+        result = self._generate_until(prompt_text, [], self.cfg.max_action_tokens + 1,
+            self.cfg.temperature if self.cfg.do_sample else None, guidance=spec,
+            min_tokens=self.cfg.min_action_tokens)
+        ids = list(result.token_ids)
+        if not ids or ids[-1] != self.tokenizer.eos_token_id:
+            raise RuntimeError("vLLM Ctrl-G action did not sample terminal EOS")
+        ids.pop()
+        if not dfa_accepts(dfa_graph, ids):
+            raise RuntimeError("vLLM Ctrl-G action is outside the policy DFA")
+        text = self.tokenizer.decode(ids, skip_special_tokens=False)
+        return replace(result, text=text, token_ids=tuple(ids), stop_found=True,
+                       truncated=False, generated_eos_tokens=1)
 
     @staticmethod
     def _stable_seed(
@@ -968,6 +1179,8 @@ class VLLMBackend(BaseBackend):
         *,
         seed: int | None = None,
         guided_regex: str | None = None,
+        guidance: dict | None = None,
+        min_tokens: int = 0,
     ) -> GeneratedChunk:
         started = time.perf_counter()
         request_seed = self.cfg.seed if seed is None else seed
@@ -976,12 +1189,28 @@ class VLLMBackend(BaseBackend):
             "return_token_ids": True,
             "seed": request_seed,
             "skip_special_tokens": False,
+            "add_special_tokens": False,
+            "top_k": getattr(self, "sampling_defaults", {}).get("top_k", 50),
+            "top_p": getattr(self, "sampling_defaults", {}).get("top_p", 1.0),
+            "min_p": getattr(self, "sampling_defaults", {}).get("min_p", 0.0),
+            "repetition_penalty": getattr(self, "sampling_defaults", {}).get("repetition_penalty", 1.0),
+            "min_tokens": 0,
+            "stop_token_ids": getattr(self, "eos_token_ids", [self.tokenizer.eos_token_id]),
         }
+        if min_tokens and guidance is None:
+            guidance = dict(version=2, phase="action", minimum=min_tokens,
+                            maximum=max_new_tokens, eos_minimum_only=True,
+                            eos_token_id=self.tokenizer.eos_token_id)
+        if guidance is not None:
+            guidance["eos_token_ids"] = getattr(self, "eos_token_ids", [self.tokenizer.eos_token_id])
+            from .vllm_guidance import WIRE_KEY
+            extra_body["vllm_xargs"] = {WIRE_KEY: json.dumps(guidance, separators=(",", ":"))}
         if guided_regex is not None:
             extra_body["structured_outputs"] = {"regex": guided_regex}
         response = self.client.completions.create(
             model=self.model,
-            prompt=prompt_text,
+            prompt=(prompt_text.token_ids if isinstance(prompt_text, ExactPrompt) else
+                    self.tokenizer.encode(prompt_text, add_special_tokens=False)),
             max_tokens=max_new_tokens,
             temperature=(
                 temperature if temperature is not None and temperature > 0 else 0.0
@@ -1018,12 +1247,20 @@ class VLLMBackend(BaseBackend):
         text, token_ids, stop_found = _crop_chunk_at_stop(
             self.tokenizer, list(token_ids), stop_strings
         )
+        usage = getattr(response, "usage", None)
+        details = getattr(usage, "prompt_tokens_details", None)
+        cached = getattr(details, "cached_tokens", None)
+        logical = getattr(usage, "prompt_tokens", None)
+        generated = getattr(usage, "completion_tokens", None)
         chunk = GeneratedChunk(
             text=text,
             token_ids=tuple(token_ids),
             stop_found=stop_found,
             truncated=not stop_found,
             latency_seconds=latency,
+            telemetry={"logical_input_tokens": logical, "cached_input_tokens": cached,
+                       "prefill_input_tokens": logical - cached if logical is not None and cached is not None else None,
+                       "generated_tokens": generated, "request_latency_seconds": latency},
         )
         if guided_regex is not None and re.fullmatch(guided_regex, text) is None:
             raise StructuredOutputMismatchError(chunk)
@@ -1107,10 +1344,7 @@ class VLLMBackend(BaseBackend):
             thought_seeds = [None] * count
         if use_state:
             state_prompts = [
-                prompt_text
-                + thought.text
-                + (THINK_CLOSE if not thought.stop_found else "")
-                + STATE_OPEN
+                self._state_prompt(prompt_text, thought)
                 for thought in thoughts
             ]
             states: list[GeneratedChunk | None] = list(
@@ -1133,7 +1367,7 @@ class VLLMBackend(BaseBackend):
             for thought, state in zip(thoughts, states)
         ]
         action_prompts = [
-            prompt_text + head.chunk.text for head in heads
+            self._extend_prompt(prompt_text, head.chunk.text, head.chunk.token_ids) for head in heads
         ]
         tails = self._generate_batch_until(
             action_prompts,

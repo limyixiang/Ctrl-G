@@ -59,6 +59,7 @@ class GeneratedChunk:
     truncated: bool
     latency_seconds: float
     generated_eos_tokens: int = 0
+    telemetry: dict = field(default_factory=dict)
 
     @property
     def num_tokens(self) -> int:
@@ -136,6 +137,7 @@ class TurnGeneration:
     hmm_context_truncated: bool = False
     sampled_head_tokens: int | None = None
     generated_eos_tokens: int = 0
+    phase_telemetry: dict = field(default_factory=dict)
 
     @property
     def total_generated_tokens(self) -> int:

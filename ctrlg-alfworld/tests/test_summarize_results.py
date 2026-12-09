@@ -21,8 +21,9 @@ def summaries():
         "hmm_sequence_format": "context_state_action_censored_v1",
         "hmm_context_format": "observable_trajectory_json_v1",
         "hmm_context_steps": 1, "max_hmm_context_tokens": 1024,
+        "backend": "hf", "sampling_defaults": None,
         "model": "m", "tokenizer": "m",
-        "prompt_format": "state_with_persistent_history_no_oracle_v1",
+        "prompt_format": "canonical_action_observation_v2",
         "split": "eval_out_of_distribution", "seed": 42,
         "max_steps": 50, "beam_size": 8, "max_thought_tokens": 1024,
         "max_state_tokens": 512, "max_action_tokens": 32,
@@ -65,7 +66,7 @@ def summaries():
                 "hmm_context_steps": 1, "max_hmm_context_tokens": 1024,
                 "selection_policy": "all_observed_attempts",
             "model": "m", "tokenizer": "m",
-            "prompt_format": "state_with_persistent_history_no_oracle_v1",
+            "prompt_format": "canonical_action_observation_v2",
         },
     }
     return {"state_prompt": baseline, "state_ctrlg": treatment}
@@ -93,6 +94,7 @@ def mask_summary():
 
 def episode_record(gamefile, success, num_steps, *, task_key="put", bad_actions=0):
     return {
+        "prompt_format": "canonical_action_observation_v2",
         "gamefile": gamefile, "task_key": task_key, "success": success,
         "num_steps": num_steps,
         "steps": [

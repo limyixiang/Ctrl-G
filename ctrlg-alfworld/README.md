@@ -6,6 +6,10 @@ The project investigates how users or programmers can express supported
 constraints in a `SKILLS.md` document and enforce them during language-model-based
 state and action generation using Ctrl-G.
 
+See [vLLM migration and runnable commands](VLLM_MIGRATION.md) for the pinned server,
+prefix-cache verification, memory configuration and fixed-trajectory benchmark.
+Both collection and all evaluation conditions default to vLLM.
+
 ## Objective and scope
 
 The objective is to connect user-editable state schemas, action templates, and
@@ -53,8 +57,8 @@ to score `action_was_admissible`. There is no symbolic state tracker and no
 fact extraction from observations or prompt text.
 
 The LLM prompt includes the task description, skill document, initial
-observation, all previous executed actions and their resulting observations,
-and the current observation. Previous generated state blocks and native
+observation and all previous executed actions and their resulting observations.
+The latest observation occurs only in its canonical history position. Previous generated state blocks and native
 thinking are logged but are not replayed in the prompt. Each turn's state is
 generated from the action/observation history. All conditions use the same
 history format and receive identical prompt content for an identical trajectory.
@@ -130,10 +134,10 @@ the selected required action.
 Native thinking is **on by default**. Both `scripts/run_eval.py` and
 `scripts/run_rollouts.py` accept `--thinking on|off`; programmatic callers use
 `GenConfig(enable_thinking=False)` and pass the same setting to
-`build_user_prompt` and `render_prompt`.
+`EpisodeHistory`.
 
 ```bash
-python ctrlg-alfworld/scripts/run_eval.py \
+python ctrlg-alfworld/scripts/run_eval.py --backend vllm --server_manifest out/vllm-server.json \
   --model Qwen/Qwen3.5-4B --condition state_mask --thinking off \
   --out results/alfworld/4b_mask_thinking_off
 
@@ -151,10 +155,9 @@ The grid example also requires `HMM_K8` and `HMM_K4` as described below.
 names and collection directories in off mode. Give other launchers separate
 `OUTPUT` directories when comparing modes.
 
-Thinking off sets the chat template's `enable_thinking=False`, renders the
-shipped skill's two thinking instructions as direct-output instructions, and
-skips the native thought request entirely. The raw skill file and hash stay
-unchanged. There are no generated thought tokens, thought latency, or synthetic
+Thinking off sets the chat template's `enable_thinking=False`, appends a fixed
+direct-output instruction after the raw skills, and skips the native thought
+request entirely. The raw skill bytes and hash stay unchanged. There are no generated thought tokens, thought latency, or synthetic
 thought closers. State/action generation, constraints, budgets, and sampling
 settings remain the same; `max_thought_tokens` is unused in off mode. Parsing
 accepts state/action output without a thinking span and flags unexpected
@@ -325,27 +328,29 @@ subset size is recorded. All attempts remain in the EM dataset. The training
 job copies data provenance to checkpoints.
 Each build uses the same game split for a fixed seed and keeps observed target
 tokens unchanged. Context tensors and LVD embeddings are rebuilt for the chosen
-window. Older unmasked `context_state_action_censored_v1` collections can also
-be rebuilt when their original `history.jsonl` is available; their saved context
-is replaced. Old masked or incompatible samples/checkpoints are rejected;
+window. New-format unmasked collections can be rebuilt when their original
+`history.jsonl` is available; their saved HMM context is replaced.
+Old prompt-format, mixed-format or masked samples/checkpoints are rejected;
 editing metadata cannot convert their token sequences.
 
 ## Evaluation
 
-Run all three conditions with the same model, skills, seed, split, and episode manifest:
+Start the worker server with `scripts/serve_vllm.py` as documented in
+[VLLM_MIGRATION.md](VLLM_MIGRATION.md), then run all three conditions with the same
+model, skills, seed, split, server manifest and episode manifest:
 
 ```bash
-python ctrlg-alfworld/scripts/run_eval.py \
+python ctrlg-alfworld/scripts/run_eval.py --backend vllm --server_manifest out/vllm-server.json \
   --model Qwen/Qwen3.5-9B \
   --condition state_prompt \
   --out results/alfworld/pair
 
-python ctrlg-alfworld/scripts/run_eval.py \
+python ctrlg-alfworld/scripts/run_eval.py --backend vllm --server_manifest out/vllm-server.json \
   --model Qwen/Qwen3.5-9B \
   --condition state_mask \
   --out results/alfworld/pair
 
-python ctrlg-alfworld/scripts/run_eval.py \
+python ctrlg-alfworld/scripts/run_eval.py --backend vllm --server_manifest out/vllm-server.json \
   --model Qwen/Qwen3.5-9B \
   --condition state_ctrlg \
   --hmm results/alfworld/hmm_context_model_9b_v1/checkpoint-112 \
@@ -412,11 +417,11 @@ combined report adds `skills_validation` with the evaluation hash, training
 hash per HMM arm, and whether each matches. Checkpoint metadata is never rewritten.
 
 ```bash
-python ctrlg-alfworld/scripts/run_eval.py \
+python ctrlg-alfworld/scripts/run_eval.py --backend vllm --server_manifest out/vllm-server.json \
   --model Qwen/Qwen3.5-9B --condition state_prompt \
   --skills ctrlg-alfworld/templates/SKILLS.md --out results/alfworld/policy_trial
 
-python ctrlg-alfworld/scripts/run_eval.py \
+python ctrlg-alfworld/scripts/run_eval.py --backend vllm --server_manifest out/vllm-server.json \
   --model Qwen/Qwen3.5-9B --condition state_ctrlg \
   --hmm results/alfworld/hmm_context_model_9b_v1/checkpoint-112 \
   --skills ctrlg-alfworld/templates/SKILLS.md --allow-skills-mismatch \
@@ -435,9 +440,9 @@ changes should use an appropriately rebuilt dataset and HMM.
 
 ## Format and migration
 
-The LLM prompt identifier remains `state_with_persistent_history_no_oracle_v1`:
-`persistent_history` means executed action/observation history, with no replay
-of generated states or native thinking. The independent HMM identifiers are
+The replacement LLM prompt identifier is `canonical_action_observation_v2`.
+Canonical chat history contains executed actions and feedback, with no replay
+of generated states or native thinking. There is no old-format prompt mode. The independent HMM identifiers are
 `context_state_action_censored_v1` and `observable_trajectory_json_v1`.
 
 `scripts/submit_all.sh` starts fresh collections in `9b_context_rollout_v1`
