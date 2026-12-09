@@ -36,7 +36,6 @@ def main(argv=None):
     p.add_argument("--samples", required=True, help="attempts.jsonl from collect")
     p.add_argument("--out", required=True)
     p.add_argument("--train-chunks", type=int, default=8)
-    p.add_argument("--dev-fraction", type=float, default=0.1)
     p.add_argument("--lvd-samples", type=int, default=1024)
     p.add_argument("--embedding-budget-gib", type=float, default=16)
     p = sub.add_parser("train-hmm")

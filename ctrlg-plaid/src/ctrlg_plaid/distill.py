@@ -1,8 +1,6 @@
 """Output-only HMM targets, native-prompt LVD, and the existing Ctrl-G EM trainer."""
 
-from collections import defaultdict
 import json
-import math
 from pathlib import Path
 import random
 import subprocess
@@ -11,25 +9,6 @@ import sys
 from .io import file_hash, teacher_identity, write_json
 from .model import load_model
 from .native import PROMPT
-
-
-def split_records(records, fraction, seed):
-    """Keep exact duplicates and native Wyckoff sketch families in one split."""
-    groups = defaultdict(list)
-    for record in records:
-        native = record.get("native")
-        group = (json.dumps([native["composition"], native["space_group"], sorted(native["orbits"])])
-                 if native else json.dumps(record["token_ids"]))
-        groups[group].append(record)
-    if len(groups) < 2 or not 0 < fraction < 1:
-        raise ValueError("need at least two families and a dev fraction in (0, 1)")
-    keys = sorted(groups)
-    random.Random(seed).shuffle(keys)
-    n_dev = max(1, min(len(keys) - 1, round(len(keys) * fraction)))
-    dev_keys = set(keys[:n_dev])
-    train = [r for key in keys if key not in dev_keys for r in groups[key]]
-    dev = [r for key in keys if key in dev_keys for r in groups[key]]
-    return train, dev
 
 
 def build(args):
@@ -46,10 +25,11 @@ def build(args):
         raise FileExistsError("build requires a fresh output directory")
     if args.train_chunks < 1 or args.lvd_samples < 1 or args.embedding_budget_gib <= 0:
         raise ValueError("chunk count, LVD count, and embedding budget must be positive")
-    train, dev = split_records(records, args.dev_fraction, args.seed)
+    train = list(records)
+    random.Random(args.seed).shuffle(train)
     if len(train) < args.train_chunks:
         raise ValueError("fewer training records than chunks")
-    # The LVD subset is strictly from train, including parse failures and censored outputs.
+    # Every collected attempt is in train, including duplicates, failures, and censored outputs.
     lvd = random.Random(args.seed).sample(train, min(args.lvd_samples, len(train)))
     model, tokenizer = load_model(args.base_model, args.adapter, args.base_revision,
                                    args.adapter_revision, args.attention, not args.no_quantize)
@@ -80,10 +60,8 @@ def build(args):
     for index in range(args.train_chunks):
         begin, end = len(train) * index // args.train_chunks, len(train) * (index + 1) // args.train_chunks
         torch.save(tensor(train[begin:end]), f"{prefix}.train.{index}")
-    torch.save(tensor(dev), f"{prefix}.dev")
     torch.save(tensor(lvd), f"{prefix}.lvd")
     write_json(f"{prefix}.train.spans.json", spans(train))
-    write_json(f"{prefix}.dev.spans.json", spans(dev))
     embeddings = torch.zeros((len(lvd), width, hidden), dtype=torch.bfloat16)
     # get_base_model retains adapter modules; .model avoids materializing vocabulary logits.
     decoder = model.get_base_model().model
@@ -100,35 +78,26 @@ def build(args):
         if (index + 1) % 100 == 0:
             print(f"LVD embeddings: {index + 1}/{len(lvd)}", flush=True)
     torch.save(embeddings, f"{prefix}.lvd.embeddings")
-    metadata = {"schema": "plaid_output_hmm_v1", "teacher": manifest["teacher"], "prompt": PROMPT,
+    metadata = {"schema": "plaid_output_hmm_v2", "teacher": manifest["teacher"], "prompt": PROMPT,
                 "source_sha256": file_hash(source), "seed": args.seed,
                 "sampling": {k: manifest[k] for k in ("temperature", "top_p", "max_new_tokens")},
-                "train_rows": len(train), "dev_rows": len(dev), "lvd_rows": len(lvd),
+                "train_rows": len(train), "dev_rows": 0, "lvd_rows": len(lvd),
                 "train_chunks": args.train_chunks, "width": width,
-                "split_unit": "native_wyckoff_sketch_or_exact_invalid_target",
+                "training_policy": "all_collected_attempts", "validation": False,
                 "target": "exact observed output tokens; actual EOS only; -2 padding",
                 "lvd_alignment": "native prompt causal predecessor hidden state"}
     write_json(out / "metadata.json", metadata)
     return metadata
 
 
-def select_checkpoint(root):
-    candidates = []
-    with open(Path(root) / "train.log") as source:
-        for line in source:
-            parts = line.strip().split("\t")
-            if len(parts) == 3:
-                try:
-                    step, dev = int(parts[0]), float(parts[2])
-                except ValueError:
-                    continue
-                if math.isfinite(dev) and (Path(root) / f"checkpoint-{step}").is_dir():
-                    candidates.append((dev, step))
-    if not candidates:
-        raise ValueError("no saved checkpoint with finite development likelihood")
-    dev, step = max(candidates)
-    value = {"checkpoint": step, "path": str((Path(root) / f"checkpoint-{step}").resolve()),
-             "dev_log_likelihood": dev, "metric": "mean output log likelihood per raw attempt"}
+def select_final_checkpoint(root, schedule, resume_checkpoint=0):
+    step = resume_checkpoint + sum(count * chunks for count, chunks in schedule)
+    checkpoint = (Path(root) / f"checkpoint-{step}").resolve()
+    if not checkpoint.is_dir():
+        raise FileNotFoundError(f"final scheduled checkpoint was not saved: {checkpoint}")
+    value = {"checkpoint": step, "path": str(checkpoint),
+             "selection": "fixed_em_schedule_final_checkpoint", "validation": False,
+             "resume_checkpoint": resume_checkpoint, "em_schedule": schedule}
     write_json(Path(root) / "checkpoint_selection.json", value)
     print(value["path"], flush=True)
     return value
@@ -137,8 +106,8 @@ def select_checkpoint(root):
 def train(args):
     root, data = Path(args.out).resolve(), Path(args.data).resolve()
     metadata = json.loads((data / "metadata.json").read_text())
-    if metadata["schema"] != "plaid_output_hmm_v1":
-        raise ValueError("wrong data format")
+    if metadata["schema"] != "plaid_output_hmm_v2":
+        raise ValueError("rebuild PLaID HMM data to train on all collected attempts (plaid_output_hmm_v2)")
     schedule = [tuple(map(int, part.split(","))) for part in args.em_schedule.split(";") if part]
     if not schedule or any(len(pair) != 2 or min(pair) < 1 for pair in schedule):
         raise ValueError("invalid EM schedule")
@@ -171,5 +140,6 @@ def train(args):
                     "--checkpoint", str(args.resume_checkpoint), "--save_per_step", str(args.save_per_step),
                     "--data_path", str(data), "--dataset", "plaid", "--total_chunks", str(metadata["train_chunks"]),
                     "--batch_size", str(args.batch_size), "--em_schedule", args.em_schedule,
-                    "--seed", str(args.seed), "--log_file", str(root / "train.log")], check=True)
-    return select_checkpoint(root)
+                    "--seed", str(args.seed), "--log_file", str(root / "train.log"),
+                    "--no_validation"], check=True)
+    return select_final_checkpoint(root, schedule, args.resume_checkpoint)

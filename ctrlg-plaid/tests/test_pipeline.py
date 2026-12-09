@@ -143,8 +143,8 @@ class PipelineTests(unittest.TestCase):
         source_dir = self.root / "raw"
         source_dir.mkdir()
         records = []
-        for index, group in enumerate(("P1", "P-1", "P2", "P3")):
-            records.append({"attempt": index, "native": asdict(parse_native(crystal(group=group))),
+        for index in range(4):
+            records.append({"attempt": index, "native": asdict(parse_native(crystal())),
                             "prompt_token_ids": [10, 11], "token_ids": [1, 2, 128], "terminated": True})
         records.append({"attempt": 4, "native": None, "prompt_token_ids": [10, 11],
                         "token_ids": [3, 4], "terminated": False})
@@ -154,30 +154,72 @@ class PipelineTests(unittest.TestCase):
             "status": "complete", "attempts": 5, "teacher": self.teacher, "prompt": PROMPT,
             "temperature": 1.3, "top_p": 0.9, "max_new_tokens": 500}))
         args = args_for(self.root / "data", self.skills)
-        args.samples, args.train_chunks, args.lvd_samples = str(source), 2, 4
-        args.dev_fraction, args.embedding_budget_gib = 0.2, 1
+        args.samples, args.train_chunks, args.lvd_samples = str(source), 2, 5
+        args.embedding_budget_gib = 1
         with patch.object(distill, "load_model", return_value=(FakeModel(), FakeTokenizer())), \
              patch.object(distill, "teacher_identity", return_value=self.teacher):
             metadata = distill.build(args)
-        self.assertEqual(metadata["train_rows"] + metadata["dev_rows"], 5)
+        self.assertEqual(metadata["train_rows"], 5)
+        self.assertEqual(metadata["dev_rows"], 0)
+        self.assertEqual(metadata["schema"], "plaid_output_hmm_v2")
+        self.assertEqual(metadata["training_policy"], "all_collected_attempts")
+        self.assertFalse(metadata["validation"])
+        self.assertEqual(list(Path(args.out).glob("plaid.dev*")), [])
         embeddings = torch.load(Path(args.out) / "plaid.lvd.embeddings", weights_only=True)
         torch.testing.assert_close(embeddings[:, 0], torch.ones_like(embeddings[:, 0]))
         spans = json.loads((Path(args.out) / "plaid.train.spans.json").read_text())
-        spans += json.loads((Path(args.out) / "plaid.dev.spans.json").read_text())
+        self.assertEqual(sorted(s["attempt"] for s in spans), list(range(5)))
         censored = [s for s in spans if s["attempt"] == 4][0]
         self.assertEqual((censored["length"], censored["terminated"]), (2, False))
         tensors = [torch.load(p, weights_only=True) for p in sorted(Path(args.out).glob("plaid.train.[0-9]*"))]
-        tensors.append(torch.load(Path(args.out) / "plaid.dev", weights_only=True))
         all_rows = torch.cat(tensors)
+        self.assertEqual(len(all_rows), 5)
+        self.assertEqual(sum(row.tolist() == [1, 2, 128] for row in all_rows), 4)
         self.assertTrue(any(row.tolist() == [3, 4, -2] for row in all_rows))
-        # The new builder must satisfy the unchanged Ctrl-G trainer's span contract.
+        lvd = torch.load(Path(args.out) / "plaid.lvd", weights_only=True)
+        self.assertEqual(len(lvd), 5)
+        self.assertTrue(any(row.tolist() == [3, 4, -2] for row in lvd))
+        # Training spans still describe exact observed output lengths with no context.
         import importlib.util
         trainer_path = Path(__file__).resolve().parents[2] / "distillation/train_hmm.py"
         spec = importlib.util.spec_from_file_location("_plaid_test_trainer", trainer_path)
         trainer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(trainer)
-        train, dev, train_contexts, dev_contexts = trainer.load_evaluation_data(args.out, "plaid", 2)
-        self.assertTrue(all(c == 0 for c in train_contexts + dev_contexts))
+        self.assertEqual(trainer.validate_spans(all_rows, spans, "train"), [0] * 5)
+
+    def test_shared_trainer_runs_without_dev_data_and_saves_resumed_final_step(self):
+        import importlib.util
+        from ctrlg import HMM
+        trainer_path = Path(__file__).resolve().parents[2] / "distillation/train_hmm.py"
+        spec = importlib.util.spec_from_file_location("_plaid_no_validation_trainer", trainer_path)
+        trainer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(trainer)
+        data = self.root / "data"
+        data.mkdir()
+        torch.save(torch.tensor([[1, 2, 0], [2, 1, -2]]), data / "plaid.train.0")
+        torch.save(torch.tensor([[3, 0, -2]]), data / "plaid.train.1")
+        output = self.root / "model"
+        output.mkdir()
+        model = HMM(2, 4, 0)
+        saved = []
+        def save(path):
+            saved.append(Path(path).name)
+            Path(path).mkdir(exist_ok=True)
+        with patch.object(trainer.HMM, "from_pretrained", return_value=model), \
+             patch.object(trainer.dist, "all_reduce"), \
+             patch.object(trainer, "tqdm", side_effect=lambda values: values), \
+             patch.object(trainer, "load_evaluation_data", side_effect=AssertionError("validation loaded")), \
+             patch.object(trainer, "evaluation_scores", side_effect=AssertionError("validation scored")), \
+             patch.object(model, "save_pretrained", side_effect=save):
+            trainer.train_hmm(0, 1, output, 8, 8, data, "plaid", 2, 2, None,
+                              [(2, 1), (1, 2)], output / "train.log", 0, .001,
+                              device="cpu", validation=False)
+        self.assertEqual(saved, ["checkpoint-12"])
+        log = (output / "train.log").read_text()
+        self.assertIn("validation=disabled", log)
+        self.assertIn("checkpoint=12", log)
+        self.assertNotIn("dev_score=", log)
+        self.assertTrue(torch.isfinite(model.beta).all())
 
     def test_official_evaluation_commands_and_denominators(self):
         directory, plaid = self.root / "generation", self.root / "PLaID"

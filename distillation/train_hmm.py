@@ -118,7 +118,7 @@ def evaluation_scores(model, train_data, dev_data, train_contexts, dev_contexts,
 def train_hmm(rank, world_size,
     model_path, checkpoint, save_per_step,
     data_path, dataset, total_chunks, batch_size, sample_length,
-    em_schedule, log_file, dropout, pseudocount, device=None):
+    em_schedule, log_file, dropout, pseudocount, device=None, validation=True):
 
     device = device or f'cuda:{os.environ.get("LOCAL_RANK", rank)}'
 
@@ -126,22 +126,29 @@ def train_hmm(rank, world_size,
     hidden_states, vocab_size, eos_token_id = hmm_model.hidden_states, hmm_model.vocab_size, hmm_model.eos_token_id
     eps_cuda = torch.tensor([1e-7], device=device)
 
-    train_eval, dev_data, train_contexts, dev_contexts = load_evaluation_data(
-        data_path, dataset, total_chunks, sample_length)
-    if rank == 0:
-        score_name = CONDITIONAL_SCORE if dev_contexts is not None else JOINT_SCORE
+    if validation:
+        train_eval, dev_data, train_contexts, dev_contexts = load_evaluation_data(
+            data_path, dataset, total_chunks, sample_length)
+        if rank == 0:
+            score_name = CONDITIONAL_SCORE if dev_contexts is not None else JOINT_SCORE
+            with open(log_file, 'a+', encoding='utf-8') as fout:
+                fout.write(f'# train_score={score_name}\n# dev_score={score_name}\n')
+                fout.write(f'# train_eval=first_rows_in_numeric_chunk_order; '
+                           f'train_eval_count={len(train_eval)}; dev_eval_count={len(dev_data)}\n')
+        train_eval, train_contexts = shard_evaluation_data(train_eval, train_contexts, rank, world_size)
+        dev_data, dev_contexts = shard_evaluation_data(dev_data, dev_contexts, rank, world_size)
+    elif rank == 0:
         with open(log_file, 'a+', encoding='utf-8') as fout:
-            fout.write(f'# train_score={score_name}\n# dev_score={score_name}\n')
-            fout.write(f'# train_eval=first_rows_in_numeric_chunk_order; '
-                       f'train_eval_count={len(train_eval)}; dev_eval_count={len(dev_data)}\n')
-    train_eval, train_contexts = shard_evaluation_data(train_eval, train_contexts, rank, world_size)
-    dev_data, dev_contexts = shard_evaluation_data(dev_data, dev_contexts, rank, world_size)
+            fout.write('# validation=disabled; checkpoint_selection=fixed_em_schedule_final_checkpoint\n')
 
     def log_scores(checkpoint):
-        train_ll, dev_ll = evaluation_scores(
-            hmm_model, train_eval, dev_data, train_contexts, dev_contexts, batch_size)
-        if rank == 0:
+        if validation:
+            train_ll, dev_ll = evaluation_scores(
+                hmm_model, train_eval, dev_data, train_contexts, dev_contexts, batch_size)
             msg = f'{checkpoint}\t{train_ll}\t{dev_ll}'
+        else:
+            msg = f'checkpoint={checkpoint}'
+        if rank == 0:
             print(msg)
             with open(log_file, 'a+', encoding='utf-8') as fout:
                 fout.write(msg + '\n')
@@ -234,6 +241,8 @@ if __name__ == '__main__':
     arg_parser.add_argument('--seed', default=42, type=int)
 
     arg_parser.add_argument('--log_file', default='', type=str)
+    arg_parser.add_argument('--no_validation', action='store_true',
+                            help='Skip train/dev likelihood evaluation; use the final scheduled checkpoint.')
 
     args = arg_parser.parse_args()
 
@@ -254,4 +263,5 @@ if __name__ == '__main__':
     train_hmm(rank, world_size,
         args.model_path, args.checkpoint, args.save_per_step,
         args.data_path, args.dataset, args.total_chunks, args.batch_size, args.sample_length,
-        em_schedule, args.log_file, args.dropout, args.pseudocount)
+        em_schedule, args.log_file, args.dropout, args.pseudocount,
+        validation=not args.no_validation)

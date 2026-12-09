@@ -118,14 +118,23 @@ and length-censored prefixes remain training examples. EOS is included only if
 the teacher actually generated it. Padding is -2, not invented EOS. The HMM sees
 output tokens only; LVD hidden states are extracted from the **adapter-enabled**
 teacher under the original prompt, aligned to each target's causal predecessor.
-Train/dev splitting keeps native sketch families and exact invalid duplicates
-together. LVD draws only from train and has an explicit RAM budget. The EM trainer
-is the existing `distillation/train_hmm.py`; initialization uses its bounded-memory
-Torch K-means implementation and does not require FAISS.
+Every collected attempt is used for HMM training, including repeated sketches
+and exact duplicate outputs. There is no train/dev split or held-out likelihood
+evaluation. LVD draws a seeded subset from the full collection and has an explicit
+RAM budget. The EM trainer is the existing `distillation/train_hmm.py`, invoked
+with `--no_validation` for PLaID; ALFWorld keeps its existing validation behavior.
+Initialization uses the trainer's bounded-memory Torch K-means implementation
+and does not require FAISS.
 
-The selected checkpoint maximizes saved development mean log likelihood per raw
-attempt. Read `results/plaid/hmm_v1/checkpoint_selection.json` for its path. Higher
-likelihood is a fit diagnostic; SUN remains a separate downstream measurement.
+Training uses the fixed EM schedule and selects its final checkpoint, regardless
+of intermediate likelihoods. The default `8,1;4,2;2,4;100,8` schedule ends at
+`checkpoint-824`. Read `results/plaid/hmm_v1/checkpoint_selection.json` for the
+final path and schedule, including any resume offset. The final checkpoint is
+saved even when it falls outside the periodic save interval. SUN remains a
+separate downstream measurement on independent generation runs.
+Older train/dev datasets must be rebuilt from their original collection into a
+fresh output directory; training requires the all-attempts `plaid_output_hmm_v2`
+data format and refuses the earlier split format.
 Teacher, tokenizer, prompt, local adapter-file hashes, and data provenance must
 match at HMM inference. Preserve adapter paths/revisions between stages.
 

@@ -3,11 +3,14 @@ import json
 from pathlib import Path
 import re
 import tempfile
+import types
 import unittest
+from unittest.mock import patch
 
 from ctrlg_plaid.archive import Archive
 from ctrlg_plaid.constraints import ExclusionCompiler, accepts
-from ctrlg_plaid.distill import select_checkpoint, split_records
+from ctrlg_plaid import distill
+from ctrlg_plaid.distill import select_final_checkpoint
 from ctrlg_plaid.native import (consistency_error, formula_key, composition_exclusion_pattern,
                                parse_native, sketch_exclusion_pattern)
 from ctrlg_plaid.skills import Skills, load_skills
@@ -154,19 +157,6 @@ class DataAndSkillsTests(unittest.TestCase):
         self.assertEqual(trim_tokens([1, 2, 9, 9, 9], 9), ([1, 2, 9], True))
         self.assertEqual(trim_tokens([1, 2], 9), ([1, 2], False))
 
-    def test_sketch_families_and_duplicate_invalid_records_do_not_leak(self):
-        records = []
-        for attempt, group in enumerate(("P1", "P-1", "P2", "P1")):
-            from dataclasses import asdict
-            records.append({"attempt": attempt, "token_ids": [attempt],
-                            "native": asdict(parse_native(crystal(group=group)))})
-        records += [{"attempt": 10 + i, "token_ids": [77], "native": None} for i in range(2)]
-        train, dev = split_records(records, 0.4, 42)
-        partitions = [{r["attempt"] for r in rows} for rows in (train, dev)]
-        self.assertTrue(any({0, 3}.issubset(p) for p in partitions))
-        self.assertTrue(any({10, 11}.issubset(p) for p in partitions))
-        self.assertFalse(partitions[0] & partitions[1])
-
     def test_skill_validation_and_duplicate_rejection(self):
         root = Path(__file__).resolve().parents[1]
         self.assertEqual(load_skills(root / "templates/SKILLS.md")[0].policy, "sketch_quota")
@@ -179,13 +169,63 @@ class DataAndSkillsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_skills(path)
 
-    def test_checkpoint_selection_ignores_unsaved_nan_and_prefers_later_ties(self):
+    def test_final_checkpoint_follows_schedule_and_resume_not_likelihood_or_latest(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for step in (0, 8, 16):
+            for step in (0, 8, 16, 17, 24):
                 (root / f"checkpoint-{step}").mkdir()
-            (root / "train.log").write_text("0\t-9\t-10\n8\t-8\t-8\n16\t-8\t-8\n24\t-1\t-1\n32\t0\tnan\n")
-            self.assertEqual(select_checkpoint(root)["checkpoint"], 16)
+            (root / "train.log").write_text("8\t-1\t-1\n16\t-10\t-10\n")
+            schedule = [(2, 4), (1, 1)]
+            selected = select_final_checkpoint(root, schedule, resume_checkpoint=8)
+            self.assertEqual(selected["checkpoint"], 17)
+            self.assertEqual(selected["selection"], "fixed_em_schedule_final_checkpoint")
+            self.assertFalse(selected["validation"])
+            self.assertNotIn("dev_log_likelihood", selected)
+            saved = json.loads((root / "checkpoint_selection.json").read_text())
+            self.assertEqual(saved["path"], str((root / "checkpoint-17").resolve()))
+            self.assertEqual(saved["em_schedule"], [[2, 4], [1, 1]])
+
+    def test_missing_scheduled_checkpoint_does_not_fall_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "checkpoint-8").mkdir()
+            with self.assertRaisesRegex(FileNotFoundError, "final scheduled checkpoint"):
+                select_final_checkpoint(root, [(2, 8)])
+            self.assertFalse((root / "checkpoint_selection.json").exists())
+
+    def test_plaid_training_disables_validation_and_selects_default_schedule_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, output = root / "data", root / "model"
+            data.mkdir()
+            metadata = {"schema": "plaid_output_hmm_v2", "train_chunks": 8,
+                        "teacher": {"vocab_size": 131, "eos_token_id": 128}}
+            (data / "metadata.json").write_text(json.dumps(metadata))
+            args = types.SimpleNamespace(data=str(data), out=str(output), hidden_states=4096,
+                resume_checkpoint=0, batch_size=32, save_per_step=8, seed=42,
+                em_schedule="8,1;4,2;2,4;100,8")
+            commands = []
+            def run(command, **kwargs):
+                commands.append(command)
+                if "--output_file" in command:
+                    Path(command[command.index("--output_file") + 1]).mkdir()
+                else:
+                    (output / "checkpoint-824").mkdir()
+            with patch.object(distill.subprocess, "run", side_effect=run):
+                selected = distill.train(args)
+            self.assertEqual(selected["checkpoint"], 824)
+            self.assertIn("--no_validation", commands[1])
+            self.assertEqual(json.loads((output / "training_data_metadata.json").read_text()), metadata)
+
+    def test_plaid_training_rejects_old_split_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "metadata.json").write_text(json.dumps({"schema": "plaid_output_hmm_v1"}))
+            args = types.SimpleNamespace(data=str(root), out=str(root / "model"))
+            with self.assertRaisesRegex(ValueError, "rebuild PLaID HMM data"), \
+                 patch.object(distill.subprocess, "run") as run:
+                distill.train(args)
+            run.assert_not_called()
 
 
 if __name__ == "__main__":
