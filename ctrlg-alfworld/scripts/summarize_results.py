@@ -343,6 +343,7 @@ def validate_comparable(
     summaries: dict[str, dict], *, hmm_context_steps: int | None = None,
     allow_source_mismatch: bool = False,
     allow_skills_mismatch: bool = False,
+    allow_hmm_prompt_mismatch: bool = False,
 ) -> None:
     """Validate matched conditions, allowing the grid's HMM context length."""
 
@@ -436,6 +437,8 @@ def validate_comparable(
     for field in ("model", "tokenizer", "prompt_format", "skills_sha256", "schema_version", "policy_version"):
         if field == "skills_sha256" and allow_skills_mismatch:
             continue
+        if field == "prompt_format" and allow_hmm_prompt_mismatch:
+            continue
         if provenance.get(field) != candidate.get(field):
             problems.append(f"state_ctrlg: HMM provenance {field} mismatch")
     if provenance.get("no_oracle_filtering") is not True:
@@ -461,6 +464,7 @@ def validate_comparable(
 def validate_grid(
     summaries: dict[str, dict], *, allow_source_mismatch: bool = False,
     allow_skills_mismatch: bool = False,
+    allow_hmm_prompt_mismatch: bool = False,
 ) -> None:
     # Historical grids have no mask-only arm. Validate it when supplied.
     missing = [arm for arm in GRID_ARMS if arm != "mask_only" and arm not in summaries]
@@ -475,6 +479,7 @@ def validate_grid(
                 hmm_context_steps=context_steps,
                 allow_source_mismatch=allow_source_mismatch,
                 allow_skills_mismatch=allow_skills_mismatch,
+                allow_hmm_prompt_mismatch=allow_hmm_prompt_mismatch,
             )
         except ValueError as exc:
             raise ValueError(f"{arm}: {exc}") from exc
@@ -494,6 +499,10 @@ def main():
     parser.add_argument(
         "--allow-skills-mismatch", action="store_true",
         help="Allow HMM training skills_sha256 to differ from evaluation; evaluation arms must still match",
+    )
+    parser.add_argument(
+        "--allow-hmm-prompt-mismatch", action="store_true",
+        help="Allow a different HMM training prompt_format; evaluation arms must still use the current prompt",
     )
     args = parser.parse_args()
     root = Path(args.results)
@@ -519,11 +528,13 @@ def main():
         validate_grid(
             summaries, allow_source_mismatch=args.allow_source_mismatch,
             allow_skills_mismatch=args.allow_skills_mismatch,
+            allow_hmm_prompt_mismatch=args.allow_hmm_prompt_mismatch,
         )
     else:
         validate_comparable(
             summaries, allow_source_mismatch=args.allow_source_mismatch,
             allow_skills_mismatch=args.allow_skills_mismatch,
+            allow_hmm_prompt_mismatch=args.allow_hmm_prompt_mismatch,
         )
     baseline = "prompt_only" if is_grid else "state_prompt"
     treatments = ("k8", "k4") if is_grid else ("state_ctrlg",)
@@ -619,6 +630,21 @@ def main():
             "matched_by_arm": {
                 arm: training_hash == evaluation_hash
                 for arm, training_hash in training_hashes.items()
+            },
+        }
+    if args.allow_hmm_prompt_mismatch:
+        evaluation_format = summaries[baseline]["prompt_format"]
+        training_formats = {
+            arm: summaries[arm]["hmm_provenance"].get("prompt_format")
+            for arm in treatments
+        }
+        output["hmm_prompt_validation"] = {
+            "allow_hmm_prompt_mismatch": True,
+            "evaluation_prompt_format": evaluation_format,
+            "hmm_training_prompt_format_by_arm": training_formats,
+            "matched_by_arm": {
+                arm: training_format == evaluation_format
+                for arm, training_format in training_formats.items()
             },
         }
     rendered = json.dumps(output, indent=2, allow_nan=False)

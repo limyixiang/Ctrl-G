@@ -12,6 +12,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--hmm")
+    parser.add_argument("--allow-hmm-prompt-mismatch", action="store_true",
+                        help="Allow a frozen HMM collected with a different LLM prompt format; keep its original provenance")
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--guidance-memory-gib", type=float, default=8)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.70)
@@ -64,13 +66,20 @@ def main():
         metadata_path = next((path for path in
             (checkpoint/"training_data_metadata.json", checkpoint.parent/"training_data_metadata.json")
             if path.is_file()), None)
-        if metadata_path is None or json.loads(metadata_path.read_text()).get("prompt_format") != PROMPT_FORMAT:
+        if metadata_path is None:
             parser.error("HMM requires matching new-format training_data_metadata.json; recollect/retrain old checkpoints")
+        metadata = json.loads(metadata_path.read_text())
+        if metadata.get("prompt_format") != PROMPT_FORMAT:
+            if not args.allow_hmm_prompt_mismatch:
+                parser.error("HMM requires matching new-format training_data_metadata.json; use --allow-hmm-prompt-mismatch for a frozen-HMM experiment")
+            print(f"Warning: using HMM training prompt_format={metadata.get('prompt_format')!r} "
+                  f"with evaluation prompt_format={PROMPT_FORMAT!r}", file=sys.stderr)
         config = json.loads((Path(args.hmm) / "config.json").read_text())
         weight_bytes = 4 * (config["hidden_states"]**2 + config["hidden_states"] * (config["vocab_size"] + 1))
         if 2 * weight_bytes > reserve:
             parser.error("guidance memory reserve cannot hold HMM weights plus workspace; increase it")
-        hmm = dict(hmm_sha256=artifact_sha256(args.hmm), hmm_vocab_size=config["vocab_size"],
+        hmm = dict(hmm_prompt_format=metadata.get("prompt_format"),
+                   hmm_sha256=artifact_sha256(args.hmm), hmm_vocab_size=config["vocab_size"],
                    hmm_eos_token_id=config["eos_token_id"], hmm_weight_bytes=weight_bytes)
         os.environ["CTRLG_HMM_PATH"] = str(Path(args.hmm).resolve())
     else:
@@ -90,6 +99,7 @@ def main():
     if args.dtype:
         command.extend(["--dtype", args.dtype])
     manifest = dict(prompt_format=PROMPT_FORMAT, vllm_version=version,
+        allow_hmm_prompt_mismatch=args.allow_hmm_prompt_mismatch,
         runtime=runtime_versions(), enable_prefix_caching=enabled,
         mamba_cache_mode=mode, gpu_memory_utilization=args.gpu_memory_utilization,
         guidance_memory_bytes=reserve, max_model_len=args.max_model_len,

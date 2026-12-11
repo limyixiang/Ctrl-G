@@ -85,6 +85,7 @@ python ctrlg-alfworld/scripts/run_eval.py \
   --thinking "$THINKING" \
   --skills "$SKILLS" \
   "${SKILLS_ARGS[@]}" \
+  "${HMM_PROMPT_ARGS[@]}" \
   "${HMM_ARGS[@]}" \
   --num_episodes "$EPISODES" \
   --max_hmm_context_tokens "${MAX_HMM_CONTEXT_TOKENS:-1024}" \

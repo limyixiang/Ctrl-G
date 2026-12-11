@@ -7,6 +7,11 @@ SERVER_MANIFEST="$OUTPUT/server_${SLURM_JOB_ID:-local}_${SLURM_ARRAY_TASK_ID:-0}
 mkdir -p "$OUTPUT"
 SERVER_HMM_ARGS=()
 if [[ -n "${SERVER_HMM:-}" ]]; then SERVER_HMM_ARGS=(--hmm "$SERVER_HMM"); fi
+# Shared with the evaluation client after this script is sourced.
+HMM_PROMPT_ARGS=()
+if [[ "${ALLOW_HMM_PROMPT_MISMATCH:-0}" == "1" ]]; then
+  HMM_PROMPT_ARGS=(--allow-hmm-prompt-mismatch)
+fi
 cleanup_vllm() {
   [[ -n "${VLLM_PID:-}" ]] || return 0
   kill "$VLLM_PID" 2>/dev/null || true
@@ -15,6 +20,7 @@ cleanup_vllm() {
 trap cleanup_vllm EXIT
 python ctrlg-alfworld/scripts/serve_vllm.py \
   --model "$MODEL" "${SERVER_HMM_ARGS[@]}" \
+  "${HMM_PROMPT_ARGS[@]}" \
   --manifest "$SERVER_MANIFEST" --port "$PORT" \
   --gpu-memory-utilization "${VLLM_GPU_MEMORY_UTILIZATION:-0.70}" \
   --guidance-memory-gib "${CTRLG_GUIDANCE_MEMORY_GIB:-8}" \

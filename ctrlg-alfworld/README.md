@@ -445,6 +445,38 @@ Canonical chat history contains executed actions and feedback, with no replay
 of generated states or native thinking. There is no old-format prompt mode. The independent HMM identifiers are
 `context_state_action_censored_v1` and `observable_trajectory_json_v1`.
 
+To test the migration with a frozen context HMM collected under the old LLM
+prompt, set `ALLOW_HMM_PROMPT_MISMATCH=1` in `eval_grid.sh` or
+`alfworld_eval.sh`. This forwards `--allow-hmm-prompt-mismatch` to both
+`serve_vllm.py` and `run_eval.py`; pass the same flag to
+`summarize_results.py` when generating a report. It permits only the HMM's
+training `prompt_format` to differ. Metadata must still exist, and evaluation
+still checks model/tokenizer, schema/policy, HMM sequence/context formats,
+context window, token budget, and collection policy. Use
+`ALLOW_SKILLS_MISMATCH=1` separately if the training skills hash also differs.
+
+The server manifest records `hmm_prompt_format` and the override; evaluation
+summaries retain the original `hmm_provenance` and override, and reports add
+`hmm_prompt_validation` with the evaluation/training formats and matches by arm.
+Checkpoint metadata is never rewritten. This runs the current canonical LLM
+prompt with the frozen HMM. Comparing against historical runs measures prompt
+and backend changes together; to isolate backend differences, run HF and vLLM
+with the same current prompt, checkpoint, and generation settings.
+
+```bash
+ALLOW_HMM_PROMPT_MISMATCH=1 ALLOW_SKILLS_MISMATCH=1 \
+  MODEL='Qwen/Qwen3.5-9B' \
+  HMM_K8='results/alfworld/hmm_context_model_9b_k8_v1/checkpoint-824' \
+  HMM_K4='results/alfworld/hmm_context_model_9b_k4_v1/checkpoint-824' \
+  OUTPUT='results/alfworld/vllm_migration/testing/grid_9b' \
+  sbatch --array=0,2-3 ctrlg-alfworld/slurm/eval_grid.sh
+```
+
+Array indices 0/1/2/3 select k8/k4/prompt-only/mask-only; the example skips k4.
+The grid summarizer requires both k8 and k4, so run index 1 as well for a full
+grid report. Use a fresh output directory for any arms that already have
+evaluation artifacts.
+
 `scripts/submit_all.sh` starts fresh collections in `9b_context_rollout_v1`
 and `4b_context_rollout_v1`. New raw samples use
 `unmasked_state_action_attempt_v1`. Resume checks enforce the raw serialization,

@@ -69,6 +69,7 @@ python ctrlg-alfworld/scripts/run_eval.py \
   --thinking "$THINKING" \
   --skills "$SKILLS" \
   "${SKILLS_ARGS[@]}" \
+  "${HMM_PROMPT_ARGS[@]}" \
   "${HMM_ARGS[@]}" \
   --num_episodes "$EPISODES" \
   --max_steps "$MAX_STEPS" \

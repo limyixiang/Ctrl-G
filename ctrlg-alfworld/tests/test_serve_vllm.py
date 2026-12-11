@@ -171,6 +171,7 @@ def test_cli_dispatch_reuses_interpreter_and_preserves_arguments_and_manifest(la
     assert "CTRLG_HMM_PATH" not in call.env
     assert str(SCRIPT.parents[1] / "src") in sys.path
     assert call.manifest == dict(prompt_format=PROMPT_FORMAT, vllm_version="0.17.1",
+        allow_hmm_prompt_mismatch=False,
         runtime={"torch": "mock-torch", "python": "mock-python"}, enable_prefix_caching=enabled,
         mamba_cache_mode="align" if enabled else "none", gpu_memory_utilization=0.7,
         guidance_memory_bytes=8 * GIB, max_model_len=16384, max_num_seqs=8,
@@ -199,9 +200,47 @@ def test_custom_options_and_hmm_provenance_reach_server(launcher, runtime, tmp_p
                         ("--max-num-seqs", "1"), ("--gpu-memory-utilization", "0.65"), ("--dtype", "bfloat16")):
         assert call.argv[call.argv.index(flag) + 1] == value
     for field, value in dict(hmm_sha256="checkpoint-hash", hmm_vocab_size=32, hmm_eos_token_id=2,
+                             hmm_prompt_format=PROMPT_FORMAT,
                              hmm_weight_bytes=592, guidance_memory_bytes=6 * GIB,
                              gpu_memory_utilization=0.65, max_num_seqs=1, max_model_len=4096, dtype="bfloat16").items():
         assert call.manifest[field] == value
+
+
+@pytest.mark.parametrize("metadata_in_parent", [False, True])
+def test_prompt_override_preserves_training_format(launcher, runtime, tmp_path, capsys, metadata_in_parent):
+    checkpoint = tmp_path / "hmm"
+    checkpoint.mkdir()
+    metadata_dir = tmp_path if metadata_in_parent else checkpoint
+    metadata_path = metadata_dir / "training_data_metadata.json"
+    metadata_path.write_text(json.dumps({"prompt_format": "decision_with_persistent_history_no_oracle_v1"}))
+    original_bytes = metadata_path.read_bytes()
+    (checkpoint / "config.json").write_text(json.dumps(dict(hidden_states=4, vocab_size=32, eos_token_id=2)))
+    runtime.argv += ["--hmm", str(checkpoint), "--allow-hmm-prompt-mismatch"]
+    launcher.main()
+    call, = runtime.calls
+    assert call.manifest["prompt_format"] == PROMPT_FORMAT
+    assert call.manifest["hmm_prompt_format"] == "decision_with_persistent_history_no_oracle_v1"
+    assert call.manifest["allow_hmm_prompt_mismatch"] is True
+    assert call.env["CTRLG_HMM_PATH"] == str(checkpoint.resolve())
+    assert metadata_path.read_bytes() == original_bytes
+    assert "Warning: using HMM training prompt_format=" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("missing_metadata", [False, True])
+def test_prompt_override_keeps_metadata_and_memory_checks(launcher, runtime, tmp_path, capsys, missing_metadata):
+    checkpoint = tmp_path / "hmm"
+    checkpoint.mkdir()
+    if not missing_metadata:
+        (checkpoint / "training_data_metadata.json").write_text(json.dumps({"prompt_format": "old-format"}))
+    (checkpoint / "config.json").write_text(json.dumps(dict(hidden_states=100000, vocab_size=32, eos_token_id=2)))
+    runtime.argv += ["--hmm", str(checkpoint), "--allow-hmm-prompt-mismatch"]
+    with pytest.raises(SystemExit) as error:
+        launcher.main()
+    assert error.value.code == 2
+    message = "training_data_metadata.json" if missing_metadata else "reserve cannot hold HMM weights"
+    assert message in capsys.readouterr().err
+    runtime.cli_main.assert_not_called()
+    assert not runtime.manifest.exists()
 
 
 def test_cli_failure_propagates_and_restores_launcher_arguments(launcher, runtime):

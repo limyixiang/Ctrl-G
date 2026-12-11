@@ -257,6 +257,48 @@ class SummaryTests(unittest.TestCase):
         values["state_ctrlg"]["hmm_provenance"]["prompt_format"] = legacy
         with self.assertRaisesRegex(ValueError, "prompt_format"):
             module.validate_comparable(values)
+        with self.assertRaisesRegex(ValueError, "prompt_format"):
+            module.validate_comparable(values, allow_hmm_prompt_mismatch=True)
+
+    def test_hmm_prompt_override_reports_original_formats_and_keeps_other_checks(self):
+        legacy = "decision_with_persistent_history_no_oracle_v1"
+        for grid in (False, True):
+            with self.subTest(grid=grid), tempfile.TemporaryDirectory() as directory:
+                values = grid_summaries() if grid else summaries()
+                treatments = ("k8", "k4") if grid else ("state_ctrlg",)
+                validate = module.validate_grid if grid else module.validate_comparable
+                for arm in treatments:
+                    values[arm]["hmm_provenance"]["prompt_format"] = legacy
+                    values[arm]["hmm_provenance"]["skills_sha256"] = "old-skills"
+                with self.assertRaisesRegex(ValueError, "prompt_format"):
+                    validate(values, allow_skills_mismatch=True)
+                validate(values, allow_skills_mismatch=True, allow_hmm_prompt_mismatch=True)
+                root = Path(directory)
+                self.write_summaries(root, values, grid=grid)
+                output = self.run_main(root, "--allow-skills-mismatch", "--allow-hmm-prompt-mismatch")
+                self.assertEqual(output["hmm_prompt_validation"], {
+                    "allow_hmm_prompt_mismatch": True,
+                    "evaluation_prompt_format": "canonical_action_observation_v2",
+                    "hmm_training_prompt_format_by_arm": dict.fromkeys(treatments, legacy),
+                    "matched_by_arm": dict.fromkeys(treatments, False),
+                })
+                for field, invalid in (
+                    ("model", "other-model"), ("tokenizer", "other-tokenizer"),
+                    ("schema_version", 2), ("policy_version", 2),
+                    ("no_oracle_filtering", False), ("constrained_state_collection", True),
+                    ("hmm_sequence_format", "old-format"), ("hmm_context_format", "old-context"),
+                    ("hmm_context_steps", 2), ("max_hmm_context_tokens", 512),
+                    ("selection_policy", "executed_sample_only"), ("skills_sha256", None),
+                ):
+                    with self.subTest(field=field):
+                        broken = deepcopy(values)
+                        broken[treatments[0]]["hmm_provenance"][field] = invalid
+                        with self.assertRaises(ValueError):
+                            validate(broken, allow_skills_mismatch=True, allow_hmm_prompt_mismatch=True)
+                broken = deepcopy(values)
+                broken[treatments[0]]["prompt_format"] = legacy
+                with self.assertRaisesRegex(ValueError, "prompt_format"):
+                    validate(broken, allow_skills_mismatch=True, allow_hmm_prompt_mismatch=True)
 
     def test_manifest_mismatch_rejected(self):
         values = summaries()

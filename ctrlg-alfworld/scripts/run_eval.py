@@ -48,8 +48,9 @@ def validate_hmm_provenance(
     hmm_path: str | None, *, skillset: SkillSet, model: str,
     hmm_context_steps=1, max_hmm_context_tokens=1024,
     allow_skills_mismatch: bool = False,
+    allow_hmm_prompt_mismatch: bool = False,
 ) -> tuple[str | None, dict | None]:
-    """Validate joint-HMM provenance, optionally allowing a different skill hash."""
+    """Validate joint-HMM provenance with explicit skills/prompt experiment overrides."""
 
     if hmm_path is None:
         return None, None
@@ -87,9 +88,13 @@ def validate_hmm_provenance(
         for key, value in expected.items()
         if metadata.get(key) != value
         and not (key == "skills_sha256" and allow_skills_mismatch)
+        and not (key == "prompt_format" and allow_hmm_prompt_mismatch)
     ]
     if mismatches:
         raise ValueError("HMM provenance mismatch: " + "; ".join(mismatches))
+    if metadata.get("prompt_format") != PROMPT_FORMAT:
+        print(f"Warning: using HMM training prompt_format={metadata.get('prompt_format')!r} "
+              f"with evaluation prompt_format={PROMPT_FORMAT!r}", file=sys.stderr)
     return str(metadata_path.resolve()), metadata
 
 
@@ -106,6 +111,10 @@ def main():
     parser.add_argument(
         "--allow-skills-mismatch", action="store_true",
         help="Allow an HMM trained with a different skills_sha256; retain all other provenance checks",
+    )
+    parser.add_argument(
+        "--allow-hmm-prompt-mismatch", action="store_true",
+        help="Allow an HMM collected with a different LLM prompt_format; retain all other provenance checks",
     )
     parser.add_argument(
         "--split",
@@ -154,6 +163,7 @@ def main():
                 hmm_path, skillset=skillset, model=args.model,
                 hmm_context_steps=args.hmm_context_steps, max_hmm_context_tokens=args.max_hmm_context_tokens,
                 allow_skills_mismatch=args.allow_skills_mismatch,
+                allow_hmm_prompt_mismatch=args.allow_hmm_prompt_mismatch,
             )
         )
     except ValueError as exc:
@@ -350,6 +360,7 @@ def main():
         ),
         "hmm_provenance": hmm_provenance,
         "allow_skills_mismatch": args.allow_skills_mismatch,
+        "allow_hmm_prompt_mismatch": args.allow_hmm_prompt_mismatch,
         "split": args.split,
         "seed": args.seed,
         "max_steps": args.max_steps,

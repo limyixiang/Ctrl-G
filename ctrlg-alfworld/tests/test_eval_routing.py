@@ -137,7 +137,41 @@ class EvalRoutingTests(unittest.TestCase):
                     directory, skillset=self.skills, model="model-a", allow_skills_mismatch=True,
                 )
 
-    def test_cli_records_override_and_both_skill_hashes(self):
+    def test_prompt_override_preserves_metadata_and_other_checks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / run_eval.HMM_TRAINING_METADATA
+            metadata = {**self.hmm_metadata(), "prompt_format": "decision_with_persistent_history_no_oracle_v1",
+                        "skills_sha256": "old-skills"}
+            path.write_text(json.dumps(metadata))
+            original_bytes = path.read_bytes()
+            _, loaded = run_eval.validate_hmm_provenance(
+                directory, skillset=self.skills, model="model-a",
+                allow_skills_mismatch=True, allow_hmm_prompt_mismatch=True,
+            )
+            self.assertEqual(loaded, metadata)
+            self.assertEqual(path.read_bytes(), original_bytes)
+            for key, incompatible in (
+                ("model", "other-model"), ("tokenizer", "other-tokenizer"),
+                ("schema_version", 2), ("policy_version", 2),
+                ("no_oracle_filtering", False), ("constrained_state_collection", True),
+                ("hmm_sequence_format", "old-format"), ("hmm_context_format", "old-context"),
+                ("hmm_context_steps", 2), ("max_hmm_context_tokens", 512),
+                ("selection_policy", "executed_sample_only"), ("skills_sha256", None),
+            ):
+                with self.subTest(field=key):
+                    path.write_text(json.dumps({**metadata, key: incompatible}))
+                    with self.assertRaisesRegex(ValueError, key):
+                        run_eval.validate_hmm_provenance(
+                            directory, skillset=self.skills, model="model-a",
+                            allow_skills_mismatch=True, allow_hmm_prompt_mismatch=True,
+                        )
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "training_data_metadata"):
+                run_eval.validate_hmm_provenance(
+                    directory, skillset=self.skills, model="model-a", allow_hmm_prompt_mismatch=True,
+                )
+
+    def test_cli_records_overrides_and_original_provenance(self):
         alfworld = ModuleType("alfworld")
         agents = ModuleType("alfworld.agents")
         environment = ModuleType("alfworld.agents.environment")
@@ -147,7 +181,8 @@ class EvalRoutingTests(unittest.TestCase):
         environment.get_environment = Mock(return_value=Mock(return_value=factory))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            metadata = {**self.hmm_metadata(), "skills_sha256": "old-skills"}
+            metadata = {**self.hmm_metadata(), "skills_sha256": "old-skills",
+                        "prompt_format": "decision_with_persistent_history_no_oracle_v1"}
             metadata_path = root / run_eval.HMM_TRAINING_METADATA
             metadata_path.write_text(json.dumps(metadata))
             config = root / "config.yaml"
@@ -162,6 +197,7 @@ class EvalRoutingTests(unittest.TestCase):
                     "--hmm", directory, "--condition", condition,
                     "--config", str(config), "--out", directory,
                     "--backend", "hf", "--num_episodes", "0", "--device", "cpu", "--allow-skills-mismatch",
+                    "--allow-hmm-prompt-mismatch",
                     *([] if enabled else ["--thinking", "off"]),
                 ]), patch.object(run_eval, "HFBackend"), patch.object(run_eval, "runtime_versions", return_value={}):
                     for old_result in root.glob("summary_*.json"):
@@ -171,6 +207,8 @@ class EvalRoutingTests(unittest.TestCase):
                     run_eval.main()
                     summary = json.loads((root / f"summary_{condition}.json").read_text())
                     self.assertTrue(summary["allow_skills_mismatch"])
+                    self.assertTrue(summary["allow_hmm_prompt_mismatch"])
+                    self.assertEqual(summary["prompt_format"], "canonical_action_observation_v2")
                     self.assertIs(summary["enable_thinking"], enabled)
                     self.assertEqual(summary["skills_sha256"], self.skills.content_sha256)
                     self.assertEqual(summary["hmm_provenance"], metadata if condition == "state_ctrlg" else None)
