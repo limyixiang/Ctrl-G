@@ -20,8 +20,6 @@ def main():
     parser.add_argument("--max-model-len", type=int, default=16384)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--max-num-seqs", type=int, default=8)
-    parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"),
-                        help="Explicit model precision for matched backend experiments")
     parser.add_argument("--disable-prefix-caching", action="store_true",
                         help="Benchmark control only; production clients reject this manifest")
     args = parser.parse_args()
@@ -96,8 +94,6 @@ def main():
         "--mamba-cache-mode", mode, "--generation-config", "vllm",
         "--logits-processors", "ctrlg_alfworld.vllm_guidance:CtrlGLogitsProcessor",
         "--enable-prompt-tokens-details", "--no-async-scheduling"]
-    if args.dtype:
-        command.extend(["--dtype", args.dtype])
     manifest = dict(prompt_format=PROMPT_FORMAT, vllm_version=version,
         allow_hmm_prompt_mismatch=args.allow_hmm_prompt_mismatch,
         runtime=runtime_versions(), enable_prefix_caching=enabled,
@@ -106,7 +102,6 @@ def main():
         max_num_seqs=args.max_num_seqs, tensor_parallel_size=1,
         async_scheduling=False, speculative_decoding=False,
         model=args.model, command=command,
-        **(dict(dtype=args.dtype) if args.dtype else {}),
         processor="ctrlg_alfworld.vllm_guidance:CtrlGLogitsProcessor",
         lookahead_cache_size=int(os.environ.get("CTRLG_LOOKAHEAD_CACHE_SIZE", "4")),
         **(hmm or {}))

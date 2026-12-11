@@ -189,20 +189,19 @@ def test_custom_options_and_hmm_provenance_reach_server(launcher, runtime, tmp_p
     (metadata_dir / "training_data_metadata.json").write_text(json.dumps({"prompt_format": PROMPT_FORMAT}))
     (checkpoint / "config.json").write_text(json.dumps(dict(hidden_states=4, vocab_size=32, eos_token_id=2)))
     runtime.argv += ["--hmm", str(checkpoint), "--port", "9012", "--max-model-len", "4096",
-                     "--max-num-seqs", "1", "--guidance-memory-gib", "6", "--gpu-memory-utilization", "0.65",
-                     "--dtype", "bfloat16"]
+                     "--max-num-seqs", "1", "--guidance-memory-gib", "6", "--gpu-memory-utilization", "0.65"]
     launcher.main()
     call, = runtime.calls
     assert call.env["CTRLG_HMM_PATH"] == str(checkpoint.resolve())
     assert call.env["CTRLG_GUIDANCE_MEMORY_BYTES"] == str(6 * GIB)
     runtime.digest.assert_called_once_with(str(checkpoint))
     for flag, value in (("--port", "9012"), ("--max-model-len", "4096"),
-                        ("--max-num-seqs", "1"), ("--gpu-memory-utilization", "0.65"), ("--dtype", "bfloat16")):
+                        ("--max-num-seqs", "1"), ("--gpu-memory-utilization", "0.65")):
         assert call.argv[call.argv.index(flag) + 1] == value
     for field, value in dict(hmm_sha256="checkpoint-hash", hmm_vocab_size=32, hmm_eos_token_id=2,
                              hmm_prompt_format=PROMPT_FORMAT,
                              hmm_weight_bytes=592, guidance_memory_bytes=6 * GIB,
-                             gpu_memory_utilization=0.65, max_num_seqs=1, max_model_len=4096, dtype="bfloat16").items():
+                             gpu_memory_utilization=0.65, max_num_seqs=1, max_model_len=4096).items():
         assert call.manifest[field] == value
 
 
