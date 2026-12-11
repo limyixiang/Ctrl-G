@@ -138,6 +138,63 @@ and `VLLM_MAX_NUM_SEQS` for the hardware. An existing evaluation condition file
 is refused; use a fresh output directory. Collection retains its explicit
 `--resume`/`--overwrite` behavior, now with prompt/runtime compatibility checks.
 
+## Startup timing and cached-model loading
+
+The server now passes the pinned release's
+[`--language-model-only`](https://docs.vllm.ai/en/v0.17.1/configuration/engine_args/#--language-model-only)
+flag. ALFWorld sends text only, so image/video encoder profiling is unnecessary.
+The manifest records this setting; prompts, HMM evidence, generation limits,
+prefix caching, compilation, and guidance checks retain their settings.
+
+`eval_grid.sh` prints its batch start and environment activation immediately.
+The shared launcher starts unbuffered Python, prints readiness progress and a
+process CPU/RSS/wait-channel snapshot every 30 seconds, and reports elapsed time
+when the API becomes ready. It also reports premature server exit codes and the
+last 60 server-log lines, instead of failing with an unexplained `kill -0` error.
+Readiness HTTP calls are bounded; the startup deadline remains 20 minutes.
+
+`serve_vllm.py` writes flushed `[ctrlg-startup ...]` markers with UTC timestamps,
+PID, elapsed time and stage durations around vLLM imports, Ctrl-G/provenance
+imports, API validation, CUDA initialization, HMM checkpoint hashing, runtime
+version collection, manifest writing and CLI import/dispatch. The final
+`enter vLLM engine startup` marker hands timing over to vLLM's model-loading,
+compilation, CUDA-graph and warmup logs. Importing the launcher in spawned workers
+does not run these stages again.
+
+For a diagnostic submission, prepend `CTRLG_PROFILE_IMPORTS=1` to the usual
+`sbatch` command. This adds Python's `-X importtime` output to the same
+`logs/vllm_<job>_<task>.log`; leave it off for steady-state measurements because
+profiling itself adds overhead. Extract stage markers with:
+
+```bash
+rg 'ctrlg-startup|Model loading took|torch.compile takes|Graph capturing finished|Application startup complete' \
+  logs/vllm_<job>_<task>.log
+```
+
+Once the model/tokenizer files are cached under the selected `HF_HOME`, prepend
+`HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1` to use that cached snapshot without Hub
+metadata requests. Hugging Face documents that
+[`HF_HUB_OFFLINE`](https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfhuboffline)
+skips even the HTTP checks normally made for cached files. Missing cached files
+fail in offline mode; use an online preparation run first when needed. Keep the
+same cache/revision when comparing runs.
+
+Interpret the timings before moving files or changing engine settings:
+
+- A long gap before Python's first marker, or slow import stages/importtime
+  entries, points to interpreter/package startup. A shared-filesystem virtual
+  environment can spend time reading many small files; a site-supported local
+  environment or container is the relevant optimization if measured.
+- A slow `hash HMM checkpoint` stage is checkpoint I/O. A node-local copy can
+  help; keep fingerprint validation enabled. Copy time also counts toward the
+  job and should be included when evaluating the benefit.
+- Delays after CLI dispatch need vLLM's own timestamps. Offline mode can remove
+  Hub metadata checks. Preserve an existing compatible compilation cache for
+  repeated runs; an empty per-job cache forces compilation again.
+
+Target-cluster startup time and the improvement from text-only/offline loading
+must still be measured; local launcher tests do not establish a GPU speedup.
+
 ## Telemetry and reproducible cache benchmark
 
 Each generated phase records logical input tokens, server-reported cached tokens,

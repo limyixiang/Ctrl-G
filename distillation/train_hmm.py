@@ -9,6 +9,7 @@ import torch.distributed as dist
 
 from tqdm import tqdm
 from ctrlg import HMM
+from ctrlg.checkpoints import CheckpointRetention
 
 
 def apply_dropout(input_ids, dropout, vocab_size, eos_token_id):
@@ -125,6 +126,8 @@ def train_hmm(rank, world_size,
     hmm_model = HMM.from_pretrained(f'{model_path}/checkpoint-{checkpoint}', map_location='cpu').to(device)
     hidden_states, vocab_size, eos_token_id = hmm_model.hidden_states, hmm_model.vocab_size, hmm_model.eos_token_id
     eps_cuda = torch.tensor([1e-7], device=device)
+    retention = (CheckpointRetention(model_path, checkpoint, log_file if validation else None)
+                 if rank == 0 else None)
 
     if validation:
         train_eval, dev_data, train_contexts, dev_contexts = load_evaluation_data(
@@ -141,23 +144,29 @@ def train_hmm(rank, world_size,
         with open(log_file, 'a+', encoding='utf-8') as fout:
             fout.write('# validation=disabled; checkpoint_selection=fixed_em_schedule_final_checkpoint\n')
 
-    def log_scores(checkpoint):
+    def log_scores(checkpoint, scores=None):
         if validation:
-            train_ll, dev_ll = evaluation_scores(
+            train_ll, dev_ll = scores if scores is not None else evaluation_scores(
                 hmm_model, train_eval, dev_data, train_contexts, dev_contexts, batch_size)
             msg = f'{checkpoint}\t{train_ll}\t{dev_ll}'
         else:
+            train_ll, dev_ll = None, None
             msg = f'checkpoint={checkpoint}'
         if rank == 0:
             print(msg)
             with open(log_file, 'a+', encoding='utf-8') as fout:
                 fout.write(msg + '\n')
+        return train_ll, dev_ll
 
     for _, step_size in em_schedule:
         assert step_size <= total_chunks
 
     step_offset = checkpoint
-    log_scores(checkpoint)
+    if rank == 0 and retention.best is not None and retention.best[0] != checkpoint:
+        log_scores(retention.best[0], retention.best[1:])
+    scores = log_scores(checkpoint)
+    if rank == 0 and validation:
+        retention.save(hmm_model, checkpoint, *scores, force=True)
     for step_count, step_size in em_schedule:
         for step_idx in range(0, step_count):
             # get train_step for current step
@@ -208,11 +217,11 @@ def train_hmm(rank, world_size,
                 hmm_model.update_params(alpha_flow, beta_flow, gamma_flow)
 
             ckpt = step_offset + step_size
-            log_scores(ckpt)
+            scores = log_scores(ckpt)
 
             if rank == 0:
-                if ckpt % save_per_step == 0 and ckpt != 0:
-                    hmm_model.save_pretrained(f'{model_path}/checkpoint-{ckpt}')
+                retention.save(hmm_model, ckpt, *scores,
+                               force=ckpt % save_per_step == 0 and ckpt != 0)
 
             step_offset += step_size
 
@@ -220,7 +229,7 @@ def train_hmm(rank, world_size,
 
     # Always materialize the final step even when it is not a save interval.
     if rank == 0:
-        hmm_model.save_pretrained(f'{model_path}/checkpoint-{step_offset}')
+        retention.save(hmm_model, step_offset, *scores, force=True)
 
 
 if __name__ == '__main__':
@@ -228,7 +237,8 @@ if __name__ == '__main__':
 
     arg_parser.add_argument('--model_path', default='', type=str)
     arg_parser.add_argument('--checkpoint', default=50, type=int)
-    arg_parser.add_argument('--save_per_step', default=150, type=int)
+    arg_parser.add_argument('--save_per_step', default=150, type=int,
+                            help='Periodic save interval; retain only latest and best dev-NLL checkpoints.')
 
     arg_parser.add_argument('--data_path', default='', type=str)
     arg_parser.add_argument('--dataset', default='', type=str)

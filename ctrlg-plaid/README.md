@@ -132,6 +132,7 @@ of intermediate likelihoods. The default `8,1;4,2;2,4;100,8` schedule ends at
 final path and schedule, including any resume offset. The final checkpoint is
 saved even when it falls outside the periodic save interval. SUN remains a
 separate downstream measurement on independent generation runs.
+With validation disabled, training retains only the latest saved checkpoint.
 Older train/dev datasets must be rebuilt from their original collection into a
 fresh output directory; training requires the all-attempts `plaid_output_hmm_v2`
 data format and refuses the earlier split format.

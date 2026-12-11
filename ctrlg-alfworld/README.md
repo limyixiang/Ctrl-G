@@ -282,6 +282,10 @@ reported as a diagnostic.
 
 The three-column training log (`checkpoint`, `train`, `dev`) now uses this same
 output-conditional score for both splits, including the initial checkpoint.
+Training retains only the latest saved checkpoint and the one with the lowest
+development NLL (highest development log likelihood). A new best is saved even
+outside `SAVE_PER_STEP`; exact ties prefer the later step. The final step is always
+saved, and resumes preserve the best retained checkpoint using `train.log`.
 Training evaluation uses the first `min(dev rows, train rows)` attempts in numeric
 chunk order, fixed across EM updates, resumes, seeds, and process counts for the
 same dataset. The header records the metric and actual evaluation counts. EM still

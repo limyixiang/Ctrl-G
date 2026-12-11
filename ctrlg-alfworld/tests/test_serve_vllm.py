@@ -156,6 +156,7 @@ def test_cli_dispatch_reuses_interpreter_and_preserves_arguments_and_manifest(la
     runtime.cli_main.assert_called_once_with()
     call, = runtime.calls
     expected_args = ["serve", "model with spaces", "--host", "127.0.0.1", "--port", "8000",
+                     "--language-model-only",
                      "--tensor-parallel-size", "1", "--max-num-seqs", "8",
                      "--max-model-len", "16384", "--gpu-memory-utilization", "0.7",
                      "--enable-prefix-caching" if enabled else "--no-enable-prefix-caching",
@@ -173,12 +174,29 @@ def test_cli_dispatch_reuses_interpreter_and_preserves_arguments_and_manifest(la
     assert call.manifest == dict(prompt_format=PROMPT_FORMAT, vllm_version="0.17.1",
         allow_hmm_prompt_mismatch=False,
         runtime={"torch": "mock-torch", "python": "mock-python"}, enable_prefix_caching=enabled,
+        language_model_only=True,
         mamba_cache_mode="align" if enabled else "none", gpu_memory_utilization=0.7,
         guidance_memory_bytes=8 * GIB, max_model_len=16384, max_num_seqs=8,
         tensor_parallel_size=1, async_scheduling=False, speculative_decoding=False,
         model="model with spaces", command=[sys.executable, "-m", "vllm.entrypoints.cli.main", *expected_args],
         processor=PROCESSOR, lookahead_cache_size=7)
     runtime.digest.assert_not_called()
+
+
+def test_startup_marker_is_flushed_before_heavy_import(launcher, runtime, monkeypatch, capsys):
+    original_import = builtins.__import__
+
+    def check_import(name, *args, **kwargs):
+        if name == "vllm":
+            assert "begin import vLLM SamplingParams" in capsys.readouterr().err
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", check_import)
+    launcher.main()
+    stderr = capsys.readouterr().err
+    assert "end import vLLM SamplingParams; duration=" in stderr
+    assert "end initialize CUDA and validate memory reserve; duration=" in stderr
+    assert "enter vLLM engine startup" in stderr
 
 
 @pytest.mark.parametrize("metadata_in_parent", [False, True])

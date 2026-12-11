@@ -15,6 +15,8 @@
 #SBATCH --mail-user=e1121685@u.nus.edu
 
 set -euo pipefail
+printf '[eval-grid %(%Y-%m-%dT%H:%M:%S%z)T] job=%s task=%s host=%s: batch script started\n' \
+  -1 "${SLURM_JOB_ID:-local}" "${SLURM_ARRAY_TASK_ID:-0}" "${HOSTNAME:-unknown}" >&2
 
 THINKING=${THINKING:-on}
 case "$THINKING" in
@@ -25,7 +27,9 @@ esac
 WORKDIR=${SLURM_SUBMIT_DIR:-$PWD}
 cd "$WORKDIR"
 mkdir -p logs
+printf '[eval-grid] activating .venv-alfworld\n' >&2
 source .venv-alfworld/bin/activate
+printf '[eval-grid] environment activated\n' >&2
 
 export TMPDIR=/tmp
 export ALFWORLD_DATA="${ALFWORLD_DATA:-$WORKDIR/alfworld_data}"
