@@ -27,8 +27,8 @@ esac
 WORKDIR=${SLURM_SUBMIT_DIR:-$PWD}
 cd "$WORKDIR"
 mkdir -p logs
-printf '[eval-grid] activating .venv-alfworld\n' >&2
-source .venv-alfworld/bin/activate
+printf '[eval-grid] preparing Python environment\n' >&2
+source ctrlg-alfworld/slurm/setup_runtime.sh
 printf '[eval-grid] environment activated\n' >&2
 
 export TMPDIR=/tmp

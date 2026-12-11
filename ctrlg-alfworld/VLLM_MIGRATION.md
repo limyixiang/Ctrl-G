@@ -195,6 +195,70 @@ Interpret the timings before moving files or changing engine settings:
 Target-cluster startup time and the improvement from text-only/offline loading
 must still be measured; local launcher tests do not establish a GPU speedup.
 
+### When startup is waiting on NFS
+
+A process repeatedly in state `D` with wait channel `nfs_wait_bit_killable`
+is waiting on the shared filesystem. The profiled xgpi11 run spent roughly the
+first 15 minutes in that state before the 1200-second launcher deadline expired.
+Its final lines were still Python import timings. Offline Hub mode does not
+remove filesystem waits, and writing import profiling output to NFS adds I/O.
+
+The collection, single-evaluation and grid launchers accept
+`CTRLG_RUNTIME_ARCHIVE` to create a Python environment on node-local disk.
+Prepare a wheel archive **on the Linux cluster**, once per environment version,
+outside the GPU evaluation allocation:
+
+```bash
+bash ctrlg-alfworld/slurm/prepare_runtime.sh
+```
+
+This creates `out/alfworld-runtime-wheels.tar` and the wheel directory beside it.
+It snapshots all installed non-editable requirements, builds/downloads wheels
+from their original requirements, and creates exact name/version install pins.
+The repository's editable packages continue to come from `PYTHONPATH`. Other
+editable packages must be made available separately. The script refuses to
+overwrite an existing output; supply a fresh directory as its first argument
+after changing dependencies. Keep the archive with the experiment's runtime
+version. Preparation may take time, but is shared by subsequent jobs.
+
+Then prepend these settings to the usual evaluation command, with a fresh output:
+
+```bash
+CTRLG_RUNTIME_ARCHIVE=out/alfworld-runtime-wheels.tar CTRLG_PROFILE_IMPORTS=0 \
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+ALLOW_HMM_PROMPT_MISMATCH=1 ALLOW_SKILLS_MISMATCH=1 \
+CTRLG_GUIDANCE_MEMORY_GIB=20 VLLM_GPU_MEMORY_UTILIZATION=0.55 \
+MODEL=Qwen/Qwen3.5-9B \
+HMM_K8=results/alfworld/hmm_context_model_9b_k8_v1/checkpoint-824 \
+OUTPUT=results/alfworld/vllm_migration/testing/startup_local_9b EPISODES=0 \
+sbatch --array=0 -t 30:00 ctrlg-alfworld/slurm/eval_grid.sh
+```
+
+`setup_runtime.sh` extracts the archive to a unique directory under
+`${CTRLG_LOCAL_ROOT:-${SLURM_TMPDIR:-/tmp}}`. Set `CTRLG_LOCAL_ROOT` to the site's
+node-local scratch directory if needed. It rejects a detected NFS/CIFS root,
+recreates the venv at its final location, installs the archived pinned wheels
+with no indexes, dependency fetching or source builds, and activates it for
+both the server and evaluation client. Temporary pip files also stay local.
+The compatible base Python used by the cluster environment must be present on
+the compute node; `CTRLG_BOOTSTRAP_PYTHON` can explicitly select it. This avoids
+relocating a copied venv with stale activation or console-script paths.
+
+Stage markers separately report extraction, environment creation/installation,
+and server startup. The 20-minute server-readiness deadline starts after staging;
+the Slurm allocation includes staging as well. `EPISODES=0` performs setup/client
+checks without evaluation episodes. Measure that route before a full run.
+
+In this mode the live server log is node-local (its path is printed in Slurm
+stderr). On normal job exit or startup failure, cleanup stops the server, copies
+the full log to the usual `logs/vllm_<job>_<task>.log`, and removes only the
+job-owned staging directory. A log-copy failure retains the directory for
+recovery. `CTRLG_KEEP_LOCAL_RUNTIME=1` also retains it for debugging. A hard Slurm
+kill can prevent cleanup, so use the printed node-local path when needed.
+The shared environment, wheel archive and experiment outputs are never removed.
+The model cache, HMM checkpoints and compilation cache retain their selected
+locations; their own stage timings may identify further I/O work.
+
 ## Telemetry and reproducible cache benchmark
 
 Each generated phase records logical input tokens, server-reported cached tokens,

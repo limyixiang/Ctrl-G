@@ -10,7 +10,11 @@ log_vllm_startup 'preparing vLLM launcher'
 export PYTHONPATH="$WORKDIR/ctrlg-alfworld/src:$WORKDIR${PYTHONPATH:+:$PYTHONPATH}"
 PORT=${PORT:-$((8000 + ${SLURM_JOB_ID:-0} % 1000))}
 SERVER_MANIFEST="$OUTPUT/server_${SLURM_JOB_ID:-local}_${SLURM_ARRAY_TASK_ID:-0}.json"
-SERVER_LOG="logs/vllm_${SLURM_JOB_ID:-local}_${SLURM_ARRAY_TASK_ID:-0}.log"
+SERVER_LOG_FINAL="logs/vllm_${SLURM_JOB_ID:-local}_${SLURM_ARRAY_TASK_ID:-0}.log"
+SERVER_LOG="$SERVER_LOG_FINAL"
+if [[ -n "${CTRLG_RUNTIME_DIR:-}" ]]; then
+  SERVER_LOG="$CTRLG_RUNTIME_DIR/vllm.log"
+fi
 mkdir -p "$OUTPUT" logs
 export PYTHONUNBUFFERED=1
 SERVER_PYTHON_ARGS=(-u)
@@ -25,9 +29,18 @@ if [[ "${ALLOW_HMM_PROMPT_MISMATCH:-0}" == "1" ]]; then
   HMM_PROMPT_ARGS=(--allow-hmm-prompt-mismatch)
 fi
 cleanup_vllm() {
-  [[ -n "${VLLM_PID:-}" ]] || return 0
-  kill "$VLLM_PID" 2>/dev/null || true
-  wait "$VLLM_PID" 2>/dev/null || true
+  if [[ -n "${VLLM_PID:-}" ]]; then
+    kill "$VLLM_PID" 2>/dev/null || true
+    wait "$VLLM_PID" 2>/dev/null || true
+  fi
+  if [[ "$SERVER_LOG" != "$SERVER_LOG_FINAL" && -f "$SERVER_LOG" ]]; then
+    log_vllm_startup "saving local server log to $SERVER_LOG_FINAL"
+    if ! cp -- "$SERVER_LOG" "$SERVER_LOG_FINAL"; then
+      log_vllm_startup "log copy failed; retaining local runtime at ${CTRLG_RUNTIME_DIR:-unknown}"
+      CTRLG_KEEP_LOCAL_RUNTIME=1
+    fi
+  fi
+  if declare -F cleanup_ctrlg_runtime >/dev/null; then cleanup_ctrlg_runtime; fi
 }
 trap cleanup_vllm EXIT
 log_vllm_startup "starting Python; import profiling=${CTRLG_PROFILE_IMPORTS:-0}; server log=$SERVER_LOG"

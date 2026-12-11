@@ -26,7 +26,7 @@ esac
 WORKDIR=${SLURM_SUBMIT_DIR:-$PWD}
 cd "$WORKDIR"
 mkdir -p logs
-source .venv-alfworld/bin/activate
+source ctrlg-alfworld/slurm/setup_runtime.sh
 
 export TMPDIR=/tmp
 export ALFWORLD_DATA="${ALFWORLD_DATA:-$WORKDIR/alfworld_data}"
