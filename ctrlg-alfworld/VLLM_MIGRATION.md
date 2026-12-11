@@ -216,6 +216,100 @@ and model/KV/guidance peak memory for that workload must be measured using the
 commands above; this implementation does not infer them from token-prefix tests.
 
 
+## Matched HF / vLLM accuracy comparison
+
+Use `scripts/compare_backends.py` and `slurm/compare_backends.sh` to distinguish
+backend differences from prefix-cache effects. This is a separate, unmasked
+diagnostic; it does not relax the production client's cache requirements or
+change production sampling defaults.
+
+The launcher runs three arms sequentially on the same GPU:
+
+| Arm | Model / decoding | Cross-request prefix caching |
+|---|---|---|
+| `hf` | Frozen local snapshot, explicit HF generation config | None |
+| `vllm_off` | Same snapshot and sampling parameters | Disabled, measured zero cached tokens |
+| `vllm_on` | Same snapshot and sampling parameters | Hybrid `align`, measured cache hit required |
+
+Ordinary within-request decoding caches remain enabled in all arms. Both
+`greedy` (all temperatures zero) and `collection` (greedy thought, state/action
+temperature 0.7 by default) run with top-k disabled, top-p 1, min-p 0, repetition
+penalty 1, one beam/request, matched EOS IDs, and 1024/512/32 phase budgets.
+HF's `top_k=0` and vLLM's `top_k=-1` are the equivalent disabled settings.
+HF's model generation defaults are neutralized as well as its per-call config.
+
+There are two measurements:
+
+1. **Frozen phase replay.** Preparation retains one selected attempt for each
+   observed environment step. Thought, state and action requests use the exact
+   same saved prompt token IDs in every arm, with fixed teacher continuations
+   between phases. Generated outputs never construct another replay request.
+   The delimiter fix is applied while rebuilding those continuations; other
+   observed state errors remain. Admissible commands are scored afterwards and
+   never sent to a model. Results retain full outputs, token IDs, first divergence
+   positions, schema validity and action admissibility. A teacher action is not
+   treated as a ground-truth optimal action.
+2. **Matched games.** Each arm runs the same games from fresh, identically seeded
+   environments, checking the initial prompt hash against the fixture. Each
+   decision uses one unmasked turn, matching evaluation rather than collection's
+   five-attempt retry policy. Initial prompts match; later prompts can diverge
+   when actions differ. Task success is reported separately from replay metrics.
+
+Use separate HF and vLLM environments. The HF interpreter must provide
+[`Qwen3_5ForConditionalGeneration`](https://huggingface.co/docs/transformers/model_doc/qwen3_5)
+for Qwen3.5 checkpoints; the diagnostic uses that class for text-only inputs.
+The existing HF `AutoModelForCausalLM` route is not used for these multimodal
+checkpoint configs. The server retains the vLLM 0.17.1 / Transformers 4.x pin.
+The local HF diagnostic checks use Transformers 5.16.1. No packages are installed
+by the launcher.
+
+From the repository root on the cluster:
+
+```bash
+mkdir -p logs
+SAMPLES=/path/to/new-rollouts/samples.jsonl \
+HF_PYTHON="$PWD/.venv/bin/python" \
+VLLM_PYTHON="$PWD/.venv-alfworld/bin/python" \
+OUTPUT=results/alfworld/matched_backend_comparison \
+sbatch ctrlg-alfworld/slurm/compare_backends.sh
+```
+
+Choose a fresh `OUTPUT`. The launcher resolves/downloads the model once to a
+single local snapshot, then supplies that same path to all arms. Set
+`MODEL_REVISION` to a commit if desired; the resolved snapshot revision and model
+file manifest are recorded even when resolving `main`. Precision is explicitly
+`bfloat16` by default (`DTYPE`), including the server's
+[`--dtype`](https://docs.vllm.ai/en/v0.17.1/configuration/engine_args/) setting.
+vLLM servers are restarted between cache treatments, with one live sequence and
+the same context limit. Warm-up probes are excluded from accuracy/timing metrics.
+
+`SEEDS=42,43,44` adds repetitions. Matching seeds do **not** imply identical random
+draws across HF and vLLM: use greedy output agreement to diagnose deterministic
+backend/cache differences, and compare quality rates across sampled repetitions.
+`RUN_GAMES=0` runs replay only; no task-success result is then claimed.
+`MAX_CASES=6 MAX_STEPS=5` provides a bounded route check. `SPLIT=train` matches the
+supplied training samples; set the split to match another source. The environment
+must use fixed templated goals and `domain_randomization=false`.
+
+To prepare a portable fixture without downloading model weights:
+
+```bash
+python ctrlg-alfworld/scripts/compare_backends.py prepare \
+  --samples /path/to/samples.jsonl --tokenizer /path/to/matching-tokenizer \
+  --out out/matched-prompts.json
+# On the cluster, FIXTURE=/path/to/matched-prompts.json can replace SAMPLES.
+```
+
+The final `comparison.json` rejects mismatched snapshot/tokenizer/source hashes,
+prompt IDs, request seeds, temperatures, sampling filters, EOS IDs, budgets,
+precision, environment settings, or incomplete request/episode sets. It separates
+HF-vs-vLLM-off differences from vLLM-off-vs-on differences. Read greedy cache
+divergences first, then backend divergences, then paired task outcomes. If these
+controls agree, investigate old-versus-new prompt serialization or other changed
+experimental conditions separately; this harness does not claim an old-prompt
+accuracy baseline. Three source games remain a diagnostic, not a benchmark-wide
+success-rate estimate.
+
 ## Validation report — 2026-12-09
 
 Work started from clean HEAD `506c8b7fbd2d860d575414f1611e29a303efe73a` on

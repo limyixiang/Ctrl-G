@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ctrlg_alfworld.backends import BaseBackend
+from ctrlg_alfworld.backends import BaseBackend, _crop_chunk_at_stop
 from ctrlg_alfworld.generation import GeneratedChunk
 from ctrlg_alfworld.distillation import load_eligible_records, validate_prompt_regime, build_contextual_records
 
@@ -24,7 +24,8 @@ SPEC.loader.exec_module(collector)
 
 
 @pytest.mark.parametrize("exhausted, accepted_state", [
-    (False, "valid"), (False, "malformed"), (False, "truncated"), (True, None),
+    (False, "valid"), (False, "malformed"), (False, "truncated"),
+    (False, "merged_delimiter"), (True, None),
 ])
 @pytest.mark.parametrize("enable_thinking", [True, False])
 def test_retries_are_saved_and_resume_preserves_nonempty_rejected_attempts(
@@ -54,6 +55,18 @@ def test_retries_are_saved_and_resume_preserves_nonempty_rejected_attempts(
     agents.environment = env_module
     env_module.get_environment = lambda kind: lambda *args, **kwargs: Factory()
     class ThinkingTokenizer(Tokenizer):
+        # Qwen can emit one token spanning the state closer and action opener.
+        merged_delimiter_id = 128
+        def __len__(self):
+            return 129
+        def encode(self, text, add_special_tokens=False):
+            parts = text.split("><")
+            ids = list(map(ord, parts[0]))
+            for part in parts[1:]:
+                ids.extend([self.merged_delimiter_id, *map(ord, part)])
+            return ids
+        def decode(self, ids, skip_special_tokens=False):
+            return "".join("><" if i == self.merged_delimiter_id else chr(i) for i in ids)
         def apply_chat_template(self, messages, **kwargs):
             assert kwargs["enable_thinking"] is enable_thinking
             return "\n".join(m["content"] for m in messages) + ("\n<think>" if enable_thinking and kwargs["add_generation_prompt"] else "")
@@ -76,6 +89,8 @@ def test_retries_are_saved_and_resume_preserves_nonempty_rejected_attempts(
                     text, closed = "malformed</state>", True
                 elif self.attempt == 2 and accepted_state == "truncated":
                     text, closed = "{task:", False
+                elif self.attempt == 2 and accepted_state == "merged_delimiter":
+                    text, closed = STATE + "</state><", True
                 else:
                     text, closed = STATE + "</state>", True
             else:
@@ -85,7 +100,9 @@ def test_retries_are_saved_and_resume_preserves_nonempty_rejected_attempts(
                     text, closed = ("bad action</action>" if self.attempt == 1 or exhausted
                                 else "take cup 1 from table 1</action>" if self.attempt == 2
                                 else "look</action>"), True
-            return GeneratedChunk(text, tuple(self.tokenizer.encode(text)), closed, not closed, .01)
+            text, ids, found = _crop_chunk_at_stop(self.tokenizer, self.tokenizer.encode(text), stops)
+            assert found is closed
+            return GeneratedChunk(text, tuple(ids), closed, not closed, .01)
     arguments = [str(SCRIPT), "--backend", "hf", "--model", "character", "--num_episodes", "1",
                  "--max_steps", "2", "--collection_max_attempts", "3", "--out", str(tmp_path)]
     if not enable_thinking:
@@ -143,7 +160,7 @@ def test_retries_are_saved_and_resume_preserves_nonempty_rejected_attempts(
         assert environment.actions == ["take cup 1 from table 1", "look"]
         assert not samples[2]["action_was_admissible"]
         selected = samples[2]
-        assert selected["state_schema_valid"] is (accepted_state == "valid")
+        assert selected["state_schema_valid"] is (accepted_state in ("valid", "merged_delimiter"))
         assert selected["execution_rejection_reasons"] == []
         assert selected["used_state_repair"] is (accepted_state == "truncated")
         histories = [json.loads(line) for line in (tmp_path/"history.jsonl").read_text().splitlines()]
@@ -151,6 +168,19 @@ def test_retries_are_saved_and_resume_preserves_nonempty_rejected_attempts(
         assert chosen_audit["state_schema_valid"] == selected["state_schema_valid"]
         assert chosen_audit["used_state_repair"] == selected["used_state_repair"]
         assert chosen_audit["selected_for_execution"]
+        if accepted_state == "merged_delimiter":
+            tokenizer = ThinkingTokenizer()
+            expected_prefix = "<state>" + STATE + "</state><action>"
+            expected_target = expected_prefix + selected["raw_tail"]
+            assert selected["raw_head"].endswith(expected_prefix)
+            assert selected["hmm_prefix_text"] == expected_prefix
+            assert tokenizer.decode(selected["hmm_prefix_token_ids"]) == expected_prefix
+            assert tokenizer.decode(selected["head_token_ids"]) == selected["raw_head"]
+            assert tokenizer.decode(selected["hmm_target_token_ids"][:-1]) == expected_target
+            assert selected["state_token_ids"] == tokenizer.encode(STATE + "</state><")
+            assert "</state><<action>" not in selected["raw_head"]
+            assert selected["parse_ok"] and selected["hmm_protocol_complete"]
+            assert not selected["used_state_repair"]
         if accepted_state == "truncated":
             assert selected["hmm_target_token_ids"] == Tokenizer().encode("<state>{task:")
             assert selected["synthetic_state_close_token_ids"] == Tokenizer().encode("</state>")

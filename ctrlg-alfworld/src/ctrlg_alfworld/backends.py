@@ -179,8 +179,9 @@ def _crop_chunk_at_stop(tokenizer, token_ids: list[int], stop_strings) -> tuple[
     try:
         end_token = token_boundary_for_char_offset(tokenizer, token_ids, end_char)
     except ValueError:
-        # Preserve exact token/text alignment. The parser can tolerate trailing
-        # characters, while distillation can reject a non-aligned boundary.
+        # Preserve sampled tokens when a token straddles the stop string, e.g.
+        # `</state><`. Head assembly reuses any emitted action-opener prefix.
+        # Other trailing text remains available for structural validation.
         return text, token_ids, True
     cropped_ids = token_ids[:end_token]
     return (
@@ -267,7 +268,15 @@ class BaseBackend:
                 append_fixed(STATE_CLOSE)
                 synthetic_state_close_token_ids = tuple(token_ids[repair_start:])
 
-        append_fixed(ACTION_OPEN)
+        action_open = ACTION_OPEN
+        if use_state and not used_state_repair:
+            # A merged token such as `><` may already begin the next tag.
+            # Complete that opener without duplicating it or retokenizing the
+            # observed state tokens used for continuation and HMM training.
+            _, _, generated_open = state.text.partition(STATE_CLOSE)
+            if ACTION_OPEN.startswith(generated_open):
+                action_open = ACTION_OPEN[len(generated_open):]
+        append_fixed(action_open)
         if not used_state_repair:
             hmm_observed_head_end = len(token_ids)
         expected = self.tokenizer.decode(token_ids, skip_special_tokens=False)
