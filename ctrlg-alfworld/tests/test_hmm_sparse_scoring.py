@@ -1,5 +1,9 @@
 """Check sparse HMM next-token scores against the former dense calculation."""
 
+import os
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 
 import numpy as np
@@ -20,6 +24,39 @@ def _edge(vocab_size, tokens):
     labels = np.zeros(vocab_size, dtype=bool)
     labels[list(tokens)] = True
     return labels
+
+
+class LogMatmulMemoryTests(unittest.TestCase):
+    def test_odd_vocab_and_strided_emissions_match_logsumexp_without_mutating_inputs(self):
+        torch.manual_seed(7)
+        for rows in (1, 3):
+            for strided in (False, True):
+                with self.subTest(rows=rows, strided=strided):
+                    forward = torch.randn(rows, 7) - 3
+                    backing = torch.randn(7, 74) - 5
+                    emissions = backing[:, ::2] if strided else backing[:, :37].contiguous()
+                    original_forward, original_emissions = forward.clone(), emissions.clone()
+                    expected = torch.logsumexp(forward[:, :, None] + emissions[None, :, :], dim=1)
+                    torch.testing.assert_close(matmul_log(forward, emissions), expected, atol=1e-5, rtol=1e-5)
+                    torch.testing.assert_close(forward, original_forward)
+                    torch.testing.assert_close(emissions, original_emissions)
+
+    def test_hmm_compilation_preserves_enabled_torch_padding(self):
+        # Most CPU tests disable Dynamo. Inspect the real compiled wrapper in a
+        # fresh process without invoking a compiler or allocating CUDA tensors.
+        code = """
+from torch._inductor import config
+assert config.shape_padding is True
+from ctrlg.utils import matmul_log
+assert matmul_log.get_compiler_config()['shape_padding'] is True
+assert config.shape_padding is True
+"""
+        env = {**os.environ, "TORCHDYNAMO_DISABLE": "0", "TORCHINDUCTOR_SHAPE_PADDING": "1"}
+        result = subprocess.run(
+            [sys.executable, "-c", code], env=env,
+            cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class SparseHMMScoringTests(unittest.TestCase):

@@ -131,6 +131,26 @@ explicitly unsupported by this adapter; the launcher disables async scheduling
 so live output-token references are current before each worker score.
 `CTRLG_LOOKAHEAD_CACHE_SIZE` controls the bounded table cache (default 4).
 
+HMM token scoring also needs an emission-sized normalization scratch tensor.
+The worker includes it when checking the lookahead/workspace reserve, before
+building the table. `ctrlg.utils.matmul_log` uses ordinary `@torch.compile`,
+with PyTorch's padding optimization enabled by default. Inductor's padding
+benchmark can temporarily duplicate the 4096-by-248077 FP32 emission matrix
+(about 3.79 GiB) on top of the live model, KV cache and HMM/lookahead allocation.
+For the 47 GB retry, keep `CTRLG_GUIDANCE_MEMORY_GIB=20` and set
+`VLLM_GPU_MEMORY_UTILIZATION=0.50` to leave more physical headroom for the
+compiler allocation. Set `TORCHINDUCTOR_SHAPE_PADDING=1` explicitly if the
+submission environment might contain an earlier padding-disable override.
+On the measured 46.38 GiB GPU, reducing utilization from 0.55 to 0.50 should
+free roughly 2.32 GiB, assuming other allocations are similar. GPU fit and
+performance still need measurement; this does not change scoring equations,
+prompt/tokenization or token budgets. The compiler option is documented in Torch 2.10's
+[`torch.compile` API](https://docs.pytorch.org/docs/2.10/generated/torch.compile.html).
+Verify a first guided state/action on the target GPU with `EPISODES=1` and a
+fresh output directory: a startup-only `EPISODES=0` run does not exercise this
+scoring path. Repository-only changes do not require rebuilding the wheel
+archive, because Ctrl-G is imported from the repository via `PYTHONPATH`.
+
 The Slurm collection, single-evaluation and grid launchers source `start_vllm.sh`.
 They start the same pinned worker server in every arm. Configure
 `VLLM_GPU_MEMORY_UTILIZATION`, `CTRLG_GUIDANCE_MEMORY_GIB`, `VLLM_MAX_MODEL_LEN`,

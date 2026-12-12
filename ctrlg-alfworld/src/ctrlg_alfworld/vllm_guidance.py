@@ -149,6 +149,9 @@ class CtrlGLogitsProcessor(LogitsProcessor):
             # Bound backward tables and construction workspace before allocating.
             states = max(max(a,b) for a,b,_ in graph["edges"]) + 1
             estimate = 4 * self.hmm.hidden_states * (states * (maximum + 6) + len(graph["edges"]))
+            # matmul_log normalizes/exponentiates beta into a full-sized scratch
+            # tensor during token scoring, after lookahead tables are retained.
+            estimate += self.hmm.beta.numel() * self.hmm.beta.element_size()
             self._ensure_memory(estimate)
             dfa = ctrlg.DFAModel(graph, graph["vocab_size"], dense_token_mask=False).to(self.device)
             return ctrlg.ConstraintLogitsProcessor(

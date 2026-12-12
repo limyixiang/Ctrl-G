@@ -244,6 +244,22 @@ def test_worker_rejects_inconsistent_budget_and_memory_reserve():
         update(worker,added=[(0,p,[],[])])
 
 
+def test_worker_reserves_emission_normalization_workspace(monkeypatch):
+    monkeypatch.delenv('CTRLG_HMM_PATH', raising=False)
+    graph = build_trie_dfa([[1, 2]], 6)
+    worker = CtrlGLogitsProcessor(None, 'cpu', False)
+    worker.hmm = ctrlg.HMM(2, 6, 0)
+    states = max(max(a, b) for a, b, _ in graph['edges']) + 1
+    table_estimate = 4 * worker.hmm.hidden_states * (states * (2 + 6) + len(graph['edges']))
+    # Tables alone fit exactly, but the full emission normalization scratch does
+    # not. Reject before allocating a DFA or constructing the lookahead table.
+    worker.memory_budget = worker._retained_bytes() + table_estimate
+    with patch.object(ctrlg, 'DFAModel', side_effect=AssertionError('allocated before workspace check')) as build:
+        with pytest.raises(ValueError, match='reserved guidance memory'):
+            worker._template('test-state', graph, 1, 2, [])
+        build.assert_not_called()
+
+
 def test_vllm_request_retains_exact_phase_ids_and_null_cache_details():
     tokenizer=CharacterTokenizer()
     backend=object.__new__(VLLMBackend)
