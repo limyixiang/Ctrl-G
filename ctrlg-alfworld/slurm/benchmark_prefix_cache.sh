@@ -15,7 +15,7 @@
 set -euo pipefail
 WORKDIR=${SLURM_SUBMIT_DIR:-$PWD}
 cd "$WORKDIR"
-source .venv-alfworld/bin/activate
+source ctrlg-alfworld/slurm/setup_runtime.sh
 export PYTHONPATH="$WORKDIR/ctrlg-alfworld/src:$WORKDIR${PYTHONPATH:+:$PYTHONPATH}"
 export TOKENIZERS_PARALLELISM=false
 MODEL=${MODEL:-Qwen/Qwen3.5-9B}
@@ -30,7 +30,7 @@ stop_server() {
     SERVER_PID=""
   fi
 }
-trap stop_server EXIT
+trap 'stop_server; cleanup_ctrlg_runtime' EXIT
 start_server() {
   local label=$1
   shift

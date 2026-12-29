@@ -50,9 +50,8 @@ in mean steps includes fewer failures at the step limit.
 ## Reproducing the configurations
 
 Run from the repository root. Each invocation below creates a separate run.
-Use the [three-arm command](../README.md#standard-slurm-grid) with
-`--array=0,2-3` for H with the 4B model and its matching k8 checkpoint.
-The same three arms with 9B make up Experiment I.
+Experiment I uses the [full 9B grid](../README.md#standard-slurm-grid) with k8
+and k4. For H, use `--array=0,2-3` with the 4B model and its k8 checkpoint.
 For D–G, first set the following environment variables.
 
 ```bash

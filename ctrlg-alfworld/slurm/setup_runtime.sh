@@ -1,8 +1,34 @@
 #!/bin/bash
-# Source after WORKDIR is selected. An optional wheel archive avoids NFS imports.
+# Source from the repository root after WORKDIR is selected.
 log_ctrlg_runtime() {
   printf '[ctrlg-runtime %(%Y-%m-%dT%H:%M:%S%z)T] %s\n' -1 "$*" >&2
 }
+
+export HF_HOME="${HF_HOME:-$WORKDIR/.hf_cache}"
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-$HF_HUB_OFFLINE}"
+
+# LVD loads the full model through Transformers. Keep the vLLM wheels out of this job.
+if [[ "${1:-}" == --hf ]]; then
+  if [[ ! -r "$WORKDIR/.venv-hf/bin/activate" || ! -x "$WORKDIR/.venv-hf/bin/python" ]]; then
+    log_ctrlg_runtime "HMM data generation requires a working $WORKDIR/.venv-hf"
+    exit 2
+  fi
+  log_ctrlg_runtime 'activating .venv-hf for HMM data generation'
+  source "$WORKDIR/.venv-hf/bin/activate"
+  return 0
+fi
+
+# An explicit empty value selects the shared venv. Only an absent default
+# archive can fall back to that venv, never an explicitly requested path.
+if [[ -z "${CTRLG_RUNTIME_ARCHIVE+x}" ]]; then
+  CTRLG_RUNTIME_ARCHIVE=out/alfworld-runtime-wheels.tar
+  if [[ ! -e "$CTRLG_RUNTIME_ARCHIVE" ]]; then
+    log_ctrlg_runtime "default archive missing: $CTRLG_RUNTIME_ARCHIVE"
+    CTRLG_RUNTIME_ARCHIVE=""
+  fi
+fi
+export CTRLG_RUNTIME_ARCHIVE
 
 CTRLG_RUNTIME_DIR=""
 CTRLG_RUNTIME_PARENT=""
@@ -24,8 +50,8 @@ cleanup_ctrlg_runtime() {
   fi
 }
 
-if [[ -z "${CTRLG_RUNTIME_ARCHIVE:-}" ]]; then
-  log_ctrlg_runtime 'activating shared .venv-alfworld (set CTRLG_RUNTIME_ARCHIVE for local packages)'
+if [[ -z "$CTRLG_RUNTIME_ARCHIVE" ]]; then
+  log_ctrlg_runtime 'activating shared .venv-alfworld'
   source "$WORKDIR/.venv-alfworld/bin/activate"
   return 0
 fi

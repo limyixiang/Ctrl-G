@@ -17,7 +17,7 @@ set -euo pipefail
 WORKDIR=${SLURM_SUBMIT_DIR:-$PWD}
 cd "$WORKDIR"
 mkdir -p logs
-source .venv-alfworld/bin/activate
+source ctrlg-alfworld/slurm/setup_runtime.sh
 
 MODEL=${MODEL:-Qwen/Qwen3.5-9B}
 DATA_DIR=${DATA_DIR:?Set DATA_DIR to the build_hmm_data.py output directory}

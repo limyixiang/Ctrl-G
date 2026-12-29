@@ -16,10 +16,11 @@ submit() {
     local name="$2$THINKING_SUFFIX"
     local output="$3$THINKING_SUFFIX"
 
-    sbatch \
+    # Keep --export=ALL from carrying OVERWRITE=1 into both collections.
+    OVERWRITE=0 sbatch \
         -t 72:00:00 \
         -p gpu-long \
-        --gres=gpu:h100-96:1 \
+        --gres=gpu:h100-47:1 \
         --job-name="$name" \
         --exclude="xgpi17,xgpi18,xgpi15" \
         --export="ALL,RESUME=$RESUME,THINKING=$THINKING,MODEL=$model,MAX_STEPS=50,EPISODES=3553,OUTPUT=$output" \

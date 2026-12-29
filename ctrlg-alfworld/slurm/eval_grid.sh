@@ -50,11 +50,19 @@ python ctrlg-alfworld/scripts/check_grid_arm.py "$OUTPUT" "$CONDITION" "$EPISODE
 # Only prepend ALLOW_SKILLS_MISMATCH=1 when deliberately evaluating with different skills.
 #
 # Full grid (0 = k8, 1 = k4, 2 = prompt only, 3 = hard masking)
+# Experiment I uses the full 9B grid. Both guidance weights default to 0.5.
+# The 9B and 4B cluster commands below already use these defaults when the archive is present.
+# CTRLG_RUNTIME_ARCHIVE=out/alfworld-runtime-wheels.tar HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+# CTRLG_PROFILE_IMPORTS=0 CTRLG_GUIDANCE_MEMORY_GIB=22 VLLM_GPU_MEMORY_UTILIZATION=0.45
 # MODEL='Qwen/Qwen3.5-9B' HMM_K8='results/alfworld/hmm_context_model_9b_k8_v1/checkpoint-824' HMM_K4='results/alfworld/hmm_context_model_9b_k4_v1/checkpoint-824' OUTPUT='results/alfworld/grid_9b' sbatch ctrlg-alfworld/slurm/eval_grid.sh
 # MODEL='Qwen/Qwen3.5-4B' HMM_K8='results/alfworld/hmm_context_model_4b_k8_v1/checkpoint-824' HMM_K4='results/alfworld/hmm_context_model_4b_k4_v1/checkpoint-824' OUTPUT='results/alfworld/grid_4b' sbatch ctrlg-alfworld/slurm/eval_grid.sh
 # MODEL='Qwen/Qwen3.5-2B' HMM_K8='results/alfworld/hmm_context_model_2b_k8_v1/checkpoint-824' HMM_K4='results/alfworld/hmm_context_model_2b_k4_v1/checkpoint-824' OUTPUT='results/alfworld/grid_2b' sbatch ctrlg-alfworld/slurm/eval_grid.sh
 #
-# Experiments H (4B) and I (9B) use three arms with state and action alpha both 0.5.
+# Historical migration test (9B k8 only, 24 hours) with full-strength guidance.
+# Use the mismatch overrides only for a deliberate frozen-HMM transfer with different skills and prompt format.
+# STATE_HMM_ALPHA=1.0 ACTION_HMM_ALPHA=1.0 ALLOW_SKILLS_MISMATCH=1 ALLOW_HMM_PROMPT_MISMATCH=1 MODEL='Qwen/Qwen3.5-9B' HMM_K8='results/alfworld/hmm_context_model_9b_k8_v1/checkpoint-824' OUTPUT='results/alfworld/vllm_migration/testing/grid_9b' sbatch --array=0 -t 24:00:00 ctrlg-alfworld/slurm/eval_grid.sh
+#
+# Experiment H (4B) and the optional three-arm variant of I (9B) skip k4. Both alphas are 0.5.
 # MODEL='Qwen/Qwen3.5-4B' HMM_K8='results/alfworld/hmm_context_model_4b_k8_v1/checkpoint-824' sbatch --array=0,2-3 ctrlg-alfworld/slurm/eval_grid.sh
 # MODEL='Qwen/Qwen3.5-9B' HMM_K8='results/alfworld/hmm_context_model_9b_k8_v1/checkpoint-824' sbatch --array=0,2-3 ctrlg-alfworld/slurm/eval_grid.sh
 #

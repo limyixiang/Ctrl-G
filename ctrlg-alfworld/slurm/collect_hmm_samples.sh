@@ -6,7 +6,8 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
-#SBATCH --gres=gpu:h100-96:1
+#SBATCH --gres=gpu:h100-47:1
+#SBATCH --exclude="xgpi17,xgpi18,xgpi15"
 #SBATCH -o logs/%x_%j.out
 #SBATCH -e logs/%x_%j.err
 #SBATCH --mail-type=BEGIN,END,FAIL
@@ -27,7 +28,6 @@ source ctrlg-alfworld/slurm/setup_runtime.sh
 
 export TMPDIR=/tmp
 export ALFWORLD_DATA="${ALFWORLD_DATA:-$WORKDIR/alfworld_data}"
-export HF_HOME="${HF_HOME:-$WORKDIR/.hf_cache}"
 export TOKENIZERS_PARALLELISM=false
 
 MODEL=${MODEL:-Qwen/Qwen3.5-9B}
@@ -79,7 +79,11 @@ jq -s '.' "$OUTPUT/history.jsonl" > "$OUTPUT/history.json"
 # From the repository root, run mkdir -p logs before submitting.
 # Short test runs use separate directories. OVERWRITE=1 replaces an existing collection.
 # MODEL=Qwen/Qwen3.5-9B THINKING=on EPISODES=3 OUTPUT=results/testing/9b_context_rollout_v1 sbatch -p gpu -t 03:00:00 ctrlg-alfworld/slurm/collect_hmm_samples.sh
-# MODEL=Qwen/Qwen3.5-9B THINKING=off EPISODES=3 OUTPUT=results/testing/9b_context_rollout_v1_thinking_off sbatch -p gpu -t 03:00:00 --gres=gpu:h100-96:1 ctrlg-alfworld/slurm/collect_hmm_samples.sh
+# MODEL=Qwen/Qwen3.5-9B THINKING=off EPISODES=3 OUTPUT=results/testing/9b_context_rollout_v1_thinking_off sbatch -p gpu -t 03:00:00 --gres=gpu:h100-47:1 ctrlg-alfworld/slurm/collect_hmm_samples.sh
+#
+# Repeat the cluster's one-hour test, overwriting only the disposable test output.
+# The default wheel archive and offline settings are applied automatically.
+# MODEL=Qwen/Qwen3.5-9B THINKING=on OVERWRITE=1 EPISODES=3 OUTPUT=results/testing/9b_context_rollout_smoke sbatch -p gpu -t 01:00:00 ctrlg-alfworld/slurm/collect_hmm_samples.sh
 #
 # Full collection and resume. Use RESUME=1 only with a matching existing run.
 # MODEL=Qwen/Qwen3.5-9B OUTPUT=results/alfworld/9b_context_rollout_v1 sbatch ctrlg-alfworld/slurm/collect_hmm_samples.sh

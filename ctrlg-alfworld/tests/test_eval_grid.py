@@ -31,6 +31,9 @@ def test_manifests_match_historical_games():
 
 def test_default_grid_and_slurm_mail():
     assert "#SBATCH --array=0-3" in (ROOT / "slurm/eval_grid.sh").read_text().splitlines()
+    collection = (ROOT / "slurm/collect_hmm_samples.sh").read_text().splitlines()
+    assert "#SBATCH --gres=gpu:h100-47:1" in collection
+    assert '#SBATCH --exclude="xgpi17,xgpi18,xgpi15"' in collection
     for script in (ROOT / "slurm").glob("*.sh"):
         header = script.read_text().splitlines()
         if any(line.startswith("#SBATCH") for line in header):
@@ -38,18 +41,30 @@ def test_default_grid_and_slurm_mail():
             assert "#SBATCH --mail-user=e1121685@u.nus.edu" in header, script
 
 
+def test_historical_migration_example_pins_full_guidance():
+    lines = (ROOT / "slurm/eval_grid.sh").read_text().splitlines()
+    example, = [line for line in lines if "vllm_migration/testing/grid_9b" in line]
+    assert "STATE_HMM_ALPHA=1.0" in example.split()
+    assert "ACTION_HMM_ALPHA=1.0" in example.split()
+
+
 @pytest.mark.skipif(not BASH, reason="Requires Bash")
 @pytest.mark.parametrize("setting, expected", [("", "on"), ("off", "off")])
 def test_bulk_collection_default_and_override(setting, expected):
     result = subprocess.run(
-        [BASH, "-c", 'sbatch() { printf "%s\\n" "$@"; }; source "$1"', "submit",
+        [BASH, "-c", 'sbatch() { printf "%s\\n" "OVERWRITE=$OVERWRITE" "$@"; }; source "$1"', "submit",
          str(ROOT / "scripts/submit_all.sh")],
-        env={"PATH": os.environ["PATH"], "THINKING": setting},
+        env={"PATH": os.environ["PATH"], "THINKING": setting, "OVERWRITE": "1", "RESUME": "1"},
         text=True, capture_output=True, check=True, timeout=10,
     )
-    jobs = [line for line in result.stdout.splitlines() if line.startswith("--export=")]
+    lines = result.stdout.splitlines()
+    jobs = [line for line in lines if line.startswith("--export=")]
     assert jobs
+    assert lines.count("OVERWRITE=0") == len(jobs)
+    assert lines.count("--gres=gpu:h100-47:1") == len(jobs)
+    assert lines.count("--exclude=xgpi17,xgpi18,xgpi15") == len(jobs)
     for job in jobs:
+        assert ",RESUME=1," in job and "OVERWRITE=1" not in job
         assert f",THINKING={expected}," in job
         assert job.endswith("_thinking_off") == (expected == "off")
 

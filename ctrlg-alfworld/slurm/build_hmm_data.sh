@@ -81,7 +81,8 @@ if (( RUN_BATCH == 0 )); then
     "$SCRIPT_PATH" --run-batch "$MODEL_SIZE" "$HMM_CONTEXT_STEPS"
 fi
 
-source "$WORKDIR/.venv-alfworld/bin/activate"
+# Embedding extraction needs native Qwen3.5 support in .venv-hf.
+source ctrlg-alfworld/slurm/setup_runtime.sh --hf
 
 LVD_SAMPLES=${LVD_SAMPLES:-10000}
 SEED=${SEED:-42}

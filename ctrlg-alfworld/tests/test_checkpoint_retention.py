@@ -190,6 +190,7 @@ def test_slurm_guards_before_metadata_lvd_and_training(tmp_path, resume, allow, 
     import sys
 
     repo = Path(__file__).resolve().parents[2]
+    (tmp_path / 'ctrlg-alfworld').symlink_to(repo / 'ctrlg-alfworld', target_is_directory=True)
     output = tmp_path / 'output'
     data = tmp_path / 'data'
     data.mkdir()
@@ -220,7 +221,7 @@ def test_slurm_guards_before_metadata_lvd_and_training(tmp_path, resume, allow, 
         'torchrun() { echo "TORCHRUN_REACHED $*"; return 29; }\n'
     )
     result = subprocess.run(['bash', str(repo / 'ctrlg-alfworld/slurm/train_hmm.sh')],
-        cwd=tmp_path, env={**os.environ, 'SLURM_SUBMIT_DIR': str(tmp_path),
+        cwd=tmp_path, env={**os.environ, 'SLURM_SUBMIT_DIR': str(tmp_path), 'CTRLG_RUNTIME_ARCHIVE': '',
                           'OUTPUT': str(output), 'DATA_DIR': str(data),
                           'RESUME_CHECKPOINT': str(resume),
                           'ALLOW_CHECKPOINT_ROLLBACK': str(int(allow))},

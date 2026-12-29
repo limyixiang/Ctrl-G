@@ -197,13 +197,13 @@ rg 'ctrlg-startup|Model loading took|torch.compile takes|Graph capturing finishe
   logs/vllm_<job>_<task>.log
 ```
 
-Once the model/tokenizer files are cached under the selected `HF_HOME`, prepend
-`HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1` to use that cached snapshot without Hub
-metadata requests. Hugging Face documents that
+ALFWorld Slurm jobs default to `HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1`.
+They read cached model and tokenizer files under `HF_HOME`, which defaults to
+`$WORKDIR/.hf_cache`. Hugging Face documents that
 [`HF_HUB_OFFLINE`](https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfhuboffline)
-skips even the HTTP checks normally made for cached files. Missing cached files
-fail in offline mode; use an online preparation run first when needed. Keep the
-same cache/revision when comparing runs.
+skips even the HTTP checks normally made for cached files. For missing files,
+use `HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0` on a node with network access.
+Keep the same cache and revision when comparing runs.
 
 Interpret the timings before moving files or changing engine settings:
 
@@ -229,14 +229,25 @@ first 15 minutes in that state before the 1200-second launcher deadline expired.
 Its final lines were still Python import timings. Offline Hub mode does not
 remove filesystem waits, and writing import profiling output to NFS adds I/O.
 
-The collection, single-evaluation and grid launchers accept
-`CTRLG_RUNTIME_ARCHIVE` to create a Python environment on node-local disk.
-Prepare a wheel archive **on the Linux cluster**, once per environment version,
-outside the GPU evaluation allocation:
+HMM dataset generation activates `.venv-hf` for native Qwen3.5 embedding
+extraction and skips the vLLM archive. Other ALFWorld Slurm jobs use
+`out/alfworld-runtime-wheels.tar` by default to create a Python environment
+on node-local disk. Prepare the archive once
+per environment version on the Linux cluster, outside the GPU allocation.
 
 ```bash
+source .venv-alfworld/bin/activate
 bash ctrlg-alfworld/slurm/prepare_runtime.sh
 ```
+
+The builder uses `CTRLG_BUILD_PYTHON` first (executable path or command on
+`PATH`), then the active virtual environment, then `.venv-alfworld/bin/python`.
+Before creating the default output directory it checks the non-editable
+versions of vLLM, Transformers and OpenAI against the `vllm` extra in
+[`pyproject.toml`](../pyproject.toml). An incompatible environment such as
+`.venv-hf` stops the build and reports missing or mismatched packages.
+Custom output paths skip this compatibility check. Use a compatible Python
+version on the compute node when installing the resulting wheels.
 
 This creates `out/alfworld-runtime-wheels.tar` and the wheel directory beside it.
 It snapshots all installed non-editable requirements, builds/downloads wheels
@@ -247,13 +258,14 @@ overwrite an existing output; supply a fresh directory as its first argument
 after changing dependencies. Keep the archive with the experiment's runtime
 version. Preparation may take time, but is shared by subsequent jobs.
 
-Then prepend these settings to the usual evaluation command, with a fresh output:
+If the default archive is absent, jobs log the fallback to the shared
+`.venv-alfworld`. Use `CTRLG_RUNTIME_ARCHIVE=''` to force the shared environment
+or `CTRLG_RUNTIME_ARCHIVE=path/to/wheels.tar` to require a particular archive.
+Both modes use the same offline defaults. To check startup with the default
+archive and a matched k8 checkpoint, use a fresh output directory.
 
 ```bash
-CTRLG_RUNTIME_ARCHIVE=out/alfworld-runtime-wheels.tar CTRLG_PROFILE_IMPORTS=0 \
-HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
-ALLOW_HMM_PROMPT_MISMATCH=1 ALLOW_SKILLS_MISMATCH=1 \
-CTRLG_GUIDANCE_MEMORY_GIB=20 VLLM_GPU_MEMORY_UTILIZATION=0.55 \
+mkdir -p logs
 MODEL=Qwen/Qwen3.5-9B \
 HMM_K8=results/alfworld/hmm_context_model_9b_k8_v1/checkpoint-824 \
 OUTPUT=results/alfworld/vllm_migration/testing/startup_local_9b EPISODES=0 \
@@ -275,8 +287,9 @@ and server startup. The 20-minute server-readiness deadline starts after staging
 the Slurm allocation includes staging as well. `EPISODES=0` performs setup/client
 checks without evaluation episodes. Measure that route before a full run.
 
-In this mode the live server log is node-local (its path is printed in Slurm
-stderr). On normal job exit or startup failure, cleanup stops the server, copies
+With a local runtime, collection and evaluation write the live server log to
+node-local storage (its path is printed in Slurm stderr). On normal job exit
+or startup failure, cleanup stops the server, copies
 the full log to the usual `logs/vllm_<job>_<task>.log`, and removes only the
 job-owned staging directory. A log-copy failure retains the directory for
 recovery. `CTRLG_KEEP_LOCAL_RUNTIME=1` also retains it for debugging. A hard Slurm

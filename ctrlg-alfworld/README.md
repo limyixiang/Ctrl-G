@@ -306,6 +306,7 @@ separate copy if they must remain available. If the previous best cannot be
 recovered from the log, inherited checkpoints are protected. The trainers use
 a POSIX advisory lock to serialize writes to a model directory.
 
+All ALFWorld Slurm jobs use the [shared runtime defaults](#slurm-runtime).
 Run these stages in order, waiting for each Slurm job to finish.
 
 ```bash
@@ -349,23 +350,45 @@ window. New-format unmasked collections can be rebuilt when their original
 Old prompt-format, mixed-format or masked samples/checkpoints are rejected;
 editing metadata cannot convert their token sequences.
 
+## Slurm runtime
+
+HMM dataset generation (`build_hmm_data.sh`) uses `.venv-hf` for native
+Qwen3.5 embedding extraction. It requires that environment even when a
+vLLM archive is available. The cache and offline settings below still apply.
+
+All other ALFWorld jobs use `out/alfworld-runtime-wheels.tar` when present.
+To create it on the cluster, activate `.venv-alfworld` and run
+`bash ctrlg-alfworld/slurm/prepare_runtime.sh`. The script checks the selected
+environment against the [vLLM requirements](pyproject.toml) before creating
+the default archive. See [runtime preparation](docs/vllm_migration.md#when-startup-is-waiting-on-nfs)
+for Python selection and custom destinations.
+If the default archive is absent, jobs log the fallback to `.venv-alfworld`.
+Set `CTRLG_RUNTIME_ARCHIVE=''` to select that environment explicitly, or set
+it to a different archive path. A missing explicit path stops the job.
+
+Hugging Face runs offline by default. Cache the model and tokenizer under
+`HF_HOME` (default `$WORKDIR/.hf_cache`) before submitting. For a first download
+on a node with network access, prepend `HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0`
+to the launch command. The wheel archive contains Python dependencies only.
+
 ## Standard Slurm grid
 
 Launch from the repository root. The default array runs four independent
 vLLM servers, one per GPU. Index 0 runs k8 Ctrl-G, 1 runs k4 Ctrl-G,
-2 runs prompt-only, and 3 runs hard masking. For 9B Experiment I, use
-`--array=0,2-3` to skip k4 and supply the matched 9B k8 checkpoint.
+2 runs prompt-only, and 3 runs hard masking. Experiment I uses all four
+configurations with the matched 9B checkpoints.
 
 ```bash
 mkdir -p logs
 job=$(MODEL=Qwen/Qwen3.5-9B \
   HMM_K8=results/alfworld/hmm_context_model_9b_k8_v1/checkpoint-824 \
-  sbatch --parsable --array=0,2-3 ctrlg-alfworld/slurm/eval_grid.sh)
+  HMM_K4=results/alfworld/hmm_context_model_9b_k4_v1/checkpoint-824 \
+  sbatch --parsable ctrlg-alfworld/slurm/eval_grid.sh)
 job=${job%%;*}
 squeue -r -j "$job"
 ```
 
-When the three tasks finish, summarize the paired runs.
+When all four tasks finish, summarize the paired runs.
 
 ```bash
 run="results/alfworld/grid_$job"
@@ -377,8 +400,8 @@ RESULTS_ROOT="$run" bash ctrlg-alfworld/scripts/generate_summary.sh 9b
 ```
 
 To repeat H, change `MODEL` to `Qwen/Qwen3.5-4B` and `HMM_K8` to its
-matching 4B checkpoint. To include k4, also set `HMM_K4` and omit
-`--array=0,2-3`. See the [launcher](slurm/eval_grid.sh) for copyable commands.
+matching 4B checkpoint. Omit `HMM_K4` and add `--array=0,2-3` to skip k4.
+See the [launcher](slurm/eval_grid.sh) for copyable commands.
 Each task requires a new arm directory under
 `OUTPUT`, defaulting to `results/alfworld/grid_ARRAYID`. Use a fresh
 directory or job ID for each comparison.
@@ -551,7 +574,10 @@ The grid summarizer includes k4 when its summary is present.
 Use a fresh output directory for any arms that already have
 evaluation artifacts.
 
-`scripts/submit_all.sh` starts the enabled model collections. Check the submission lines before launching. New raw samples use
+`scripts/submit_all.sh` starts the enabled model collections with `OVERWRITE=0`
+even if the submitting shell has exported `OVERWRITE=1`. Both bulk and standalone
+collection request one `h100-47` and exclude `xgpi17,xgpi18,xgpi15`.
+Check the submission lines before launching. New raw samples use
 `unmasked_state_action_attempt_v1`. Resume checks enforce the raw serialization,
 sampling policy, `collection_execution_policy` and retry budget; HMM context
 settings are independent of collection. Collections from older serialization versions cannot be resumed
