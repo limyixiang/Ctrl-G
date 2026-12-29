@@ -84,12 +84,20 @@ def git_revision(repository: str | Path) -> str | None:
     return result.stdout.strip()
 
 
-def runtime_versions() -> dict[str, str]:
+def runtime_versions() -> dict[str, str | None]:
     import transformers
+    import importlib.metadata
 
-    return {
+    result = {
         "python": platform.python_version(),
         "torch": torch.__version__,
         "transformers": transformers.__version__,
         "cuda": torch.version.cuda or "none",
     }
+
+    for package in ("vllm", "openai"):
+        try:
+            result[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            result[package] = None
+    return result

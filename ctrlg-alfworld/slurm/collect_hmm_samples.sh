@@ -12,9 +12,6 @@
 #SBATCH --mail-type=BEGIN,END,FAIL
 #SBATCH --mail-user=e1121685@u.nus.edu
 
-# Example:
-# MODEL=Qwen/Qwen3.5-9B THINKING=off OVERWRITE=1 EPISODES=3 OUTPUT=results/testing/9b_context_rollout_v1 sbatch -p gpu -t 03:00:00 --gres=gpu:h100-96:1 ctrlg-alfworld/slurm/collect_hmm_samples.sh
-
 set -euo pipefail
 
 THINKING=${THINKING:-on}
@@ -26,7 +23,7 @@ esac
 WORKDIR=${SLURM_SUBMIT_DIR:-$PWD}
 cd "$WORKDIR"
 mkdir -p logs
-source .venv-alfworld/bin/activate
+source ctrlg-alfworld/slurm/setup_runtime.sh
 
 export TMPDIR=/tmp
 export ALFWORLD_DATA="${ALFWORLD_DATA:-$WORKDIR/alfworld_data}"
@@ -34,7 +31,6 @@ export HF_HOME="${HF_HOME:-$WORKDIR/.hf_cache}"
 export TOKENIZERS_PARALLELISM=false
 
 MODEL=${MODEL:-Qwen/Qwen3.5-9B}
-SERVED_NAME=${SERVED_NAME:-$MODEL}
 EPISODES=${EPISODES:-3553}
 TEMPERATURE=${TEMPERATURE:-0.7}
 COLLECTION_MAX_ATTEMPTS=${COLLECTION_MAX_ATTEMPTS:-5}
@@ -59,36 +55,13 @@ if [[ "${MAX_STEPS:-50}" -ne 50 ]]; then
   OUTPUT_ARGS+=(--max_steps $MAX_STEPS)
 fi
 
-cleanup() {
-  [[ -n "${VLLM_PID:-}" ]] || return 0
-  kill "$VLLM_PID" 2>/dev/null || true
-  wait "$VLLM_PID" 2>/dev/null || true
-}
-trap cleanup EXIT
-
-vllm serve "$MODEL" \
-  --served-model-name "$SERVED_NAME" \
-  --host 127.0.0.1 \
-  --port "$PORT" \
-  --tensor-parallel-size 1 \
-  --gpu-memory-utilization 0.90 \
-  --max-model-len 16384 \
-  --gdn-prefill-backend triton \
-  >"logs/vllm_${SLURM_JOB_ID}.log" 2>&1 &
-VLLM_PID=$!
-
-for _ in $(seq 1 120); do
-  if curl -sf "http://127.0.0.1:$PORT/v1/models" >/dev/null; then
-    break
-  fi
-  kill -0 "$VLLM_PID"
-  sleep 10
-done
-curl -sf "http://127.0.0.1:$PORT/v1/models" >/dev/null
+SERVER_HMM=""
+source ctrlg-alfworld/slurm/start_vllm.sh
 
 python ctrlg-alfworld/scripts/run_rollouts.py \
   --backend vllm \
-  --model "$SERVED_NAME" \
+  --server_manifest "$SERVER_MANIFEST" \
+  --model "$MODEL" \
   --tokenizer "$MODEL" \
   --base_url "http://127.0.0.1:$PORT/v1" \
   --num_episodes "$EPISODES" \
@@ -102,3 +75,12 @@ python ctrlg-alfworld/scripts/run_rollouts.py \
   --out "$OUTPUT"
 
 jq -s '.' "$OUTPUT/history.jsonl" > "$OUTPUT/history.json"
+
+# From the repository root, run mkdir -p logs before submitting.
+# Short test runs use separate directories. OVERWRITE=1 replaces an existing collection.
+# MODEL=Qwen/Qwen3.5-9B THINKING=on EPISODES=3 OUTPUT=results/testing/9b_context_rollout_v1 sbatch -p gpu -t 03:00:00 ctrlg-alfworld/slurm/collect_hmm_samples.sh
+# MODEL=Qwen/Qwen3.5-9B THINKING=off EPISODES=3 OUTPUT=results/testing/9b_context_rollout_v1_thinking_off sbatch -p gpu -t 03:00:00 --gres=gpu:h100-96:1 ctrlg-alfworld/slurm/collect_hmm_samples.sh
+#
+# Full collection and resume. Use RESUME=1 only with a matching existing run.
+# MODEL=Qwen/Qwen3.5-9B OUTPUT=results/alfworld/9b_context_rollout_v1 sbatch ctrlg-alfworld/slurm/collect_hmm_samples.sh
+# MODEL=Qwen/Qwen3.5-9B RESUME=1 OUTPUT=results/alfworld/9b_context_rollout_v1 sbatch ctrlg-alfworld/slurm/collect_hmm_samples.sh

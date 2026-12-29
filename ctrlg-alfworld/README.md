@@ -6,6 +6,13 @@ The project investigates how users or programmers can express supported
 constraints in a `SKILLS.md` document and enforce them during language-model-based
 state and action generation using Ctrl-G.
 
+See [vLLM migration and runnable commands](docs/vllm_migration.md) for the pinned server,
+prefix-cache verification, memory configuration and fixed-trajectory benchmark.
+Both collection and all evaluation conditions default to vLLM. See the
+[standard Slurm grid](#standard-slurm-grid) and [experiment history](docs/experiment_history.md).
+Use `EpisodeHistory` for multi-turn prompts. The legacy single-turn helpers
+`render_prompt` and `build_user_prompt` are deprecated.
+
 ## Objective and scope
 
 The objective is to connect user-editable state schemas, action templates, and
@@ -53,8 +60,8 @@ to score `action_was_admissible`. There is no symbolic state tracker and no
 fact extraction from observations or prompt text.
 
 The LLM prompt includes the task description, skill document, initial
-observation, all previous executed actions and their resulting observations,
-and the current observation. Previous generated state blocks and native
+observation and all previous executed actions and their resulting observations.
+The latest observation occurs only in its canonical history position. Previous generated state blocks and native
 thinking are logged but are not replayed in the prompt. Each turn's state is
 generated from the action/observation history. All conditions use the same
 history format and receive identical prompt content for an identical trajectory.
@@ -130,31 +137,31 @@ the selected required action.
 Native thinking is **on by default**. Both `scripts/run_eval.py` and
 `scripts/run_rollouts.py` accept `--thinking on|off`; programmatic callers use
 `GenConfig(enable_thinking=False)` and pass the same setting to
-`build_user_prompt` and `render_prompt`.
+`EpisodeHistory`.
 
 ```bash
-python ctrlg-alfworld/scripts/run_eval.py \
+python ctrlg-alfworld/scripts/run_eval.py --backend vllm --server_manifest out/vllm-server.json \
   --model Qwen/Qwen3.5-4B --condition state_mask --thinking off \
   --out results/alfworld/4b_mask_thinking_off
 
 MODEL=Qwen/Qwen3.5-4B THINKING=off OUTPUT=results/alfworld/grid_4b_thinking_off \
+  HMM_K8=/path/to/thinking-off-4b-k8/checkpoint-824 \
   sbatch ctrlg-alfworld/slurm/eval_grid.sh
 
 THINKING=off OUTPUT=results/alfworld/4b_rollouts_thinking_off \
   MODEL=Qwen/Qwen3.5-4B sbatch ctrlg-alfworld/slurm/collect_hmm_samples.sh
 ```
 
-The grid example also requires `HMM_K8` and `HMM_K4` as described below.
+The grid example requires a matching thinking-off `HMM_K8`.
 `THINKING=on|off` is supported by `slurm/alfworld_eval.sh`,
 `slurm/eval_grid.sh`, `slurm/collect_hmm_samples.sh`, and
 `scripts/submit_all.sh`. The bulk submitter adds `_thinking_off` to its job
 names and collection directories in off mode. Give other launchers separate
 `OUTPUT` directories when comparing modes.
 
-Thinking off sets the chat template's `enable_thinking=False`, renders the
-shipped skill's two thinking instructions as direct-output instructions, and
-skips the native thought request entirely. The raw skill file and hash stay
-unchanged. There are no generated thought tokens, thought latency, or synthetic
+Thinking off sets the chat template's `enable_thinking=False`, appends a fixed
+direct-output instruction after the raw skills, and skips the native thought
+request entirely. The raw skill bytes and hash stay unchanged. There are no generated thought tokens, thought latency, or synthetic
 thought closers. State/action generation, constraints, budgets, and sampling
 settings remain the same; `max_thought_tokens` is unused in off mode. Parsing
 accepts state/action output without a thinking span and flags unexpected
@@ -164,9 +171,8 @@ Collection metadata, samples, evaluation summaries, and episode records save
 `enable_thinking`. Resume and dataset building reject mixed thinking modes,
 and result summaries require the same mode across their compared arms. Older
 artifacts without this field are treated as thinking on. Dataset/checkpoint
-provenance carries the collection mode. Evaluation can reuse an HMM collected
-under the other mode for a transfer ablation; its original collection mode is
-retained in `hmm_provenance`. To train a matched HMM, collect in the desired
+provenance carries the collection mode. A transfer ablation using a different training mode requires
+`--allow-hmm-thinking-mismatch`. Its original mode is retained in `hmm_provenance`. To train a matched HMM, collect in the desired
 mode and build/train into separate data and checkpoint directories.
 
 With thinking on, strict generation has five phases:
@@ -229,7 +235,7 @@ C_t <state>STATE</state><action>ACTION</action> EOS
 ```
 
 `C_t` is compact deterministic JSON containing the task, initial observation,
-the last `--hmm_context_steps` executed action/observation turns (default 1),
+the last `--hmm_context_steps` executed action/observation turns (default 8),
 and the current observation. Current feedback is deduplicated against the last
 turn. It contains no old state summaries, native thinking, oracle commands or
 rejected attempts. Its budget is `--max_hmm_context_tokens` (default 1024):
@@ -279,6 +285,10 @@ reported as a diagnostic.
 
 The three-column training log (`checkpoint`, `train`, `dev`) now uses this same
 output-conditional score for both splits, including the initial checkpoint.
+Training retains only the latest saved checkpoint and the one with the lowest
+development NLL (highest development log likelihood). A new best is saved even
+outside `SAVE_PER_STEP`; exact ties prefer the later step. The final step is always
+saved, and resumes preserve the best retained checkpoint using `train.log`.
 Training evaluation uses the first `min(dev rows, train rows)` attempts in numeric
 chunk order, fixed across EM updates, resumes, seeds, and process counts for the
 same dataset. The header records the metric and actual evaluation counts. EM still
@@ -287,24 +297,33 @@ fits joint sequence likelihood; joint held-out fit is reported by
 scoring. Legacy datasets without either file use explicitly labelled joint scores
 on both splits; old logs without metric headers retain their legacy labels.
 
-Start fresh data and checkpoint directories:
+A fresh Slurm training job reserves a new `OUTPUT` directory before writing
+metadata or running LVD. Choose a new path if it already exists. Resume using
+`RESUME_CHECKPOINT=N` with the matching training data. Resuming behind a newer
+checkpoint requires `ALLOW_CHECKPOINT_ROLLBACK=1` (direct trainers use
+`--allow_checkpoint_rollback`). Rollback can prune newer checkpoints. Preserve a
+separate copy if they must remain available. If the previous best cannot be
+recovered from the log, inherited checkpoints are protected. The trainers use
+a POSIX advisory lock to serialize writes to a model directory.
+
+Run these stages in order, waiting for each Slurm job to finish.
 
 ```bash
 MODEL=Qwen/Qwen3.5-9B OUTPUT=results/alfworld/9b_context_rollout_v1 \
   sbatch ctrlg-alfworld/slurm/collect_hmm_samples.sh
 
-bash ctrlg-alfworld/slurm/build_hmm_data.sh 9B 1
+bash ctrlg-alfworld/slurm/build_hmm_data.sh 9B 8
 
 # Reuse the same raw rollouts with a different history window.
 bash ctrlg-alfworld/slurm/build_hmm_data.sh 9B 3
 
-MODEL=Qwen/Qwen3.5-9B DATA_DIR=results/alfworld/hmm_context_data_9b_k1_b1024_v1 \
-  OUTPUT=results/alfworld/hmm_context_model_9b_v1 \
+MODEL=Qwen/Qwen3.5-9B DATA_DIR=results/alfworld/hmm_context_data_9b_k8_b1024_v1 \
+  OUTPUT=results/alfworld/hmm_context_model_9b_k8_v1 \
   sbatch ctrlg-alfworld/slurm/train_hmm.sh
 ```
 
 The build script takes the model size (case insensitive, default `9B`) and
-HMM context steps (default `1`), then submits itself with `sbatch`. For example,
+HMM context steps (default `8`), then submits itself with `sbatch`. For example,
 `bash ctrlg-alfworld/slurm/build_hmm_data.sh 4B 8` uses `Qwen/Qwen3.5-4B`,
 reads `results/alfworld/4b_context_rollout_v1/samples.jsonl` and its sibling
 `history.jsonl`, and writes `results/alfworld/hmm_context_data_4b_k8_b1024_v1`.
@@ -325,30 +344,91 @@ subset size is recorded. All attempts remain in the EM dataset. The training
 job copies data provenance to checkpoints.
 Each build uses the same game split for a fixed seed and keeps observed target
 tokens unchanged. Context tensors and LVD embeddings are rebuilt for the chosen
-window. Older unmasked `context_state_action_censored_v1` collections can also
-be rebuilt when their original `history.jsonl` is available; their saved context
-is replaced. Old masked or incompatible samples/checkpoints are rejected;
+window. New-format unmasked collections can be rebuilt when their original
+`history.jsonl` is available; their saved HMM context is replaced.
+Old prompt-format, mixed-format or masked samples/checkpoints are rejected;
 editing metadata cannot convert their token sequences.
+
+## Standard Slurm grid
+
+Launch from the repository root. The default array runs four independent
+vLLM servers, one per GPU. Index 0 runs k8 Ctrl-G, 1 runs k4 Ctrl-G,
+2 runs prompt-only, and 3 runs hard masking. For 9B Experiment I, use
+`--array=0,2-3` to skip k4 and supply the matched 9B k8 checkpoint.
+
+```bash
+mkdir -p logs
+job=$(MODEL=Qwen/Qwen3.5-9B \
+  HMM_K8=results/alfworld/hmm_context_model_9b_k8_v1/checkpoint-824 \
+  sbatch --parsable --array=0,2-3 ctrlg-alfworld/slurm/eval_grid.sh)
+job=${job%%;*}
+squeue -r -j "$job"
+```
+
+When the three tasks finish, summarize the paired runs.
+
+```bash
+run="results/alfworld/grid_$job"
+python ctrlg-alfworld/scripts/summarize_results.py \
+  --results "$run" --out "$run/grid_summary.json"
+
+# Optional per-game failure reports
+RESULTS_ROOT="$run" bash ctrlg-alfworld/scripts/generate_summary.sh 9b
+```
+
+To repeat H, change `MODEL` to `Qwen/Qwen3.5-4B` and `HMM_K8` to its
+matching 4B checkpoint. To include k4, also set `HMM_K4` and omit
+`--array=0,2-3`. See the [launcher](slurm/eval_grid.sh) for copyable commands.
+Each task requires a new arm directory under
+`OUTPUT`, defaulting to `results/alfworld/grid_ARRAYID`. Use a fresh
+directory or job ID for each comparison.
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `STATE_HMM_ALPHA`, `ACTION_HMM_ALPHA` | 0.5 each | Scale only the enabled HMM corrections. Both accept values in (0, 1]. |
+| `THINKING` | `on` | Must match HMM training unless explicitly overridden. |
+| `EPISODES`, `SEED` | 134, 42 | Verify the first N games against the [ordered manifest](configs/eval_ood_seed42_games.txt) for seed 42. |
+| `EPISODE_SUBSET` | unset | Use a numbered TSV instead of a prefix. The row count supplies `EPISODES` if omitted. |
+| `EXPECTED_GAMEFILES` | seed-42 manifest | Override the ordered manifest for another split order. A custom seed needs its own manifest for this check. |
+| `MAX_STEPS`, `BEAM_SIZE` | 50, 1 | One beam is required by the vLLM adapter. |
+| `MAX_HMM_PREFIX_TOKENS` | unset | Set 0 for state-only guidance. A positive limit enables per-step fallback to masking. |
+| `CTRLG_GUIDANCE_MEMORY_GIB`, `VLLM_GPU_MEMORY_UTILIZATION` | 22, 0.45 | Match the memory settings used in E–H. |
+
+The single-condition launcher `slurm/alfworld_eval.sh` also uses these guidance
+defaults. Supply `HMM` for `state_ctrlg` and set `HMM_CONTEXT_STEPS` if the
+checkpoint uses a window other than 8. In either launcher a mismatched training
+mode requires `ALLOW_HMM_THINKING_MISMATCH=1`. The metadata preserves both modes.
+For a pilot or ablation see [Experiments A–H](docs/experiment_history.md).
+
+The grid checks the selected condition, checkpoint hash against the server,
+episode count and guidance rates. For the two masked conditions, the grid also
+writes `state_diagnostics.json` from the completed trace. The state comparison
+never changes the history or generated fields. Combined reports record the
+guidance scope, phase weights, training mode and prefix limit in `hmm_artifacts`.
+Historical summaries without weights used 1.0 per enabled phase. The legacy
+zero-prefix ablation is reported as `state_only` with no action weight.
 
 ## Evaluation
 
-Run all three conditions with the same model, skills, seed, split, and episode manifest:
+Start the worker server with `scripts/serve_vllm.py` as documented in
+[the migration guide](docs/vllm_migration.md), then run all three conditions with the same
+model, skills, seed, split, server manifest and episode manifest:
 
 ```bash
-python ctrlg-alfworld/scripts/run_eval.py \
+python ctrlg-alfworld/scripts/run_eval.py --backend vllm --server_manifest out/vllm-server.json \
   --model Qwen/Qwen3.5-9B \
   --condition state_prompt \
   --out results/alfworld/pair
 
-python ctrlg-alfworld/scripts/run_eval.py \
+python ctrlg-alfworld/scripts/run_eval.py --backend vllm --server_manifest out/vllm-server.json \
   --model Qwen/Qwen3.5-9B \
   --condition state_mask \
   --out results/alfworld/pair
 
-python ctrlg-alfworld/scripts/run_eval.py \
+python ctrlg-alfworld/scripts/run_eval.py --backend vllm --server_manifest out/vllm-server.json \
   --model Qwen/Qwen3.5-9B \
   --condition state_ctrlg \
-  --hmm results/alfworld/hmm_context_model_9b_v1/checkpoint-112 \
+  --hmm results/alfworld/hmm_context_model_9b_k8_v1/checkpoint-824 \
   --out results/alfworld/pair
 
 python ctrlg-alfworld/scripts/summarize_results.py \
@@ -412,13 +492,13 @@ combined report adds `skills_validation` with the evaluation hash, training
 hash per HMM arm, and whether each matches. Checkpoint metadata is never rewritten.
 
 ```bash
-python ctrlg-alfworld/scripts/run_eval.py \
+python ctrlg-alfworld/scripts/run_eval.py --backend vllm --server_manifest out/vllm-server.json \
   --model Qwen/Qwen3.5-9B --condition state_prompt \
   --skills ctrlg-alfworld/templates/SKILLS.md --out results/alfworld/policy_trial
 
-python ctrlg-alfworld/scripts/run_eval.py \
+python ctrlg-alfworld/scripts/run_eval.py --backend vllm --server_manifest out/vllm-server.json \
   --model Qwen/Qwen3.5-9B --condition state_ctrlg \
-  --hmm results/alfworld/hmm_context_model_9b_v1/checkpoint-112 \
+  --hmm results/alfworld/hmm_context_model_9b_k8_v1/checkpoint-824 \
   --skills ctrlg-alfworld/templates/SKILLS.md --allow-skills-mismatch \
   --out results/alfworld/policy_trial
 
@@ -435,13 +515,43 @@ changes should use an appropriately rebuilt dataset and HMM.
 
 ## Format and migration
 
-The LLM prompt identifier remains `state_with_persistent_history_no_oracle_v1`:
-`persistent_history` means executed action/observation history, with no replay
-of generated states or native thinking. The independent HMM identifiers are
+The replacement LLM prompt identifier is `canonical_action_observation_v2`.
+Canonical chat history contains executed actions and feedback, with no replay
+of generated states or native thinking. There is no old-format prompt mode. The independent HMM identifiers are
 `context_state_action_censored_v1` and `observable_trajectory_json_v1`.
 
-`scripts/submit_all.sh` starts fresh collections in `9b_context_rollout_v1`
-and `4b_context_rollout_v1`. New raw samples use
+To test the migration with a frozen context HMM collected under the old LLM
+prompt, set `ALLOW_HMM_PROMPT_MISMATCH=1` in `eval_grid.sh` or
+`alfworld_eval.sh`. This forwards `--allow-hmm-prompt-mismatch` to both
+`serve_vllm.py` and `run_eval.py`; pass the same flag to
+`summarize_results.py` when generating a report. It permits only the HMM's
+training `prompt_format` to differ. Metadata must still exist, and evaluation
+still checks model/tokenizer, schema/policy, HMM sequence/context formats,
+context window, token budget, and collection policy. Use
+`ALLOW_SKILLS_MISMATCH=1` separately if the training skills hash also differs.
+
+The server manifest records `hmm_prompt_format` and the override; evaluation
+summaries retain the original `hmm_provenance` and override, and reports add
+`hmm_prompt_validation` with the evaluation/training formats and matches by arm.
+Checkpoint metadata is never rewritten. This runs the current canonical LLM
+prompt with the frozen HMM. Comparing against historical runs measures prompt
+and backend changes together; to isolate backend differences, run HF and vLLM
+with the same current prompt, checkpoint, and generation settings.
+
+```bash
+ALLOW_HMM_PROMPT_MISMATCH=1 ALLOW_SKILLS_MISMATCH=1 \
+  MODEL='Qwen/Qwen3.5-9B' \
+  HMM_K8='results/alfworld/hmm_context_model_9b_k8_v1/checkpoint-824' \
+  OUTPUT='results/alfworld/vllm_migration/testing/grid_9b' \
+  sbatch --array=0,2-3 ctrlg-alfworld/slurm/eval_grid.sh
+```
+
+Array indices 0/1/2/3 select k8/k4/prompt-only/mask-only; the example skips k4.
+The grid summarizer includes k4 when its summary is present.
+Use a fresh output directory for any arms that already have
+evaluation artifacts.
+
+`scripts/submit_all.sh` starts the enabled model collections. Check the submission lines before launching. New raw samples use
 `unmasked_state_action_attempt_v1`. Resume checks enforce the raw serialization,
 sampling policy, `collection_execution_policy` and retry budget; HMM context
 settings are independent of collection. Collections from older serialization versions cannot be resumed

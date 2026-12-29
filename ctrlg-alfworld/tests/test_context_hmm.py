@@ -157,7 +157,7 @@ def test_builder_reuses_raw_targets_and_only_past_executed_history(tmp_path):
                   selected_sample=None, state="secret state", candidates=["rejected action"])
              for i in range(4)]
     history = tmp_path/"history.jsonl"
-    history.write_text(json.dumps(dict(episode=0, gamefile="one", task_description="task",
+    history.write_text(json.dumps(dict(prompt_format="canonical_action_observation_v2", episode=0, gamefile="one", task_description="task",
         initial_observation="room", steps=steps))+"\n")
     rows = [raw_record(make_attempt("partial"), step=3, sample=i) for i in range(2)]
     original = json.dumps(rows, sort_keys=True)
@@ -187,7 +187,7 @@ def test_builder_reuses_raw_targets_and_only_past_executed_history(tmp_path):
     with pytest.raises(ValueError, match="episode/game history"):
         build_contextual_records(Tokenizer(), mismatched, history)
     steps[0]["action"] = ""
-    history.write_text(json.dumps(dict(episode=0, gamefile="one", task_description="task",
+    history.write_text(json.dumps(dict(prompt_format="canonical_action_observation_v2", episode=0, gamefile="one", task_description="task",
         initial_observation="room", steps=steps))+"\n")
     with pytest.raises(ValueError, match="unexecuted or incomplete"):
         build_contextual_records(Tokenizer(), rows, history, k=0)
@@ -200,7 +200,7 @@ def test_builder_rebuilds_older_unmasked_context_without_changing_targets(tmp_pa
     row.pop("hmm_action_start_in_target")
     row.update(step=1, action="go to")
     history = tmp_path/"history.jsonl"
-    history.write_text(json.dumps(dict(episode=0, gamefile="one", task_description="task",
+    history.write_text(json.dumps(dict(prompt_format="canonical_action_observation_v2", episode=0, gamefile="one", task_description="task",
         initial_observation="room", steps=[dict(step=0, action="look", observation="seen"),
                                            dict(step=1, action="", observation="seen")]))+"\n")
     rebuilt = build_contextual_records(Tokenizer(), [row], history, k=1)[0]
@@ -334,7 +334,7 @@ def test_dataset_cli_writes_all_attempts_and_explicit_lengths(tmp_path, monkeypa
     rows = []
     histories = []
     for episode, game in enumerate(("a","b")):
-        histories.append(dict(episode=episode, gamefile=game, task_description="task",
+        histories.append(dict(prompt_format="canonical_action_observation_v2", episode=episode, gamefile=game, task_description="task",
             initial_observation="room", steps=[dict(step=i, action=f"executed {i}",
                 observation=f"feedback {i}", selected_sample=None) for i in range(3)]))
         for step in range(3):
@@ -344,7 +344,7 @@ def test_dataset_cli_writes_all_attempts_and_explicit_lengths(tmp_path, monkeypa
                 row.update(use_state=True,constrained_state_collection=False,
                            no_oracle_filtering=True,schema_version=1,policy_version=1,
                            skills_sha256="skills",model="character",tokenizer="character",
-                           prompt_format="state_with_persistent_history_no_oracle_v1",
+                           prompt_format="canonical_action_observation_v2",
                            collection_max_attempts=5,parse_ok=False)
                 rows.append(row)
     samples = tmp_path/"samples.jsonl"
@@ -361,7 +361,7 @@ def test_dataset_cli_writes_all_attempts_and_explicit_lengths(tmp_path, monkeypa
     assert metadata["selection_policy"] == "all_observed_attempts"
     assert metadata["train_records"] == metadata["dev_records"] == 6
     assert metadata["completed_records"] == metadata["truncated_records"] == 6
-    assert metadata["hmm_context_steps"] == 1 and metadata["max_hmm_context_tokens"] == 1024
+    assert metadata["hmm_context_steps"] == 8 and metadata["max_hmm_context_tokens"] == 1024
     assert metadata["context_construction_stage"] == "dataset_build"
     assert metadata["hmm_context_usage"]["steps"] == 6
     assert metadata["history_source_sha256"]
@@ -370,13 +370,13 @@ def test_dataset_cli_writes_all_attempts_and_explicit_lengths(tmp_path, monkeypa
     assert len(spans) == len(dev) == 6
     partial = next(i for i,s in enumerate(spans) if not s["completed"])
     assert (dev[partial,spans[partial]["length"]:] == -2).all()
-    second = tmp_path/"k2"
+    second = tmp_path/"k1"
     monkeypatch.setattr(sys,"argv",[str(source),"--samples",str(samples),"--tokenizer","character",
-        "--output_dir",str(second),"--dev_fraction",".5","--hmm_context_steps","2",
+        "--output_dir",str(second),"--dev_fraction",".5","--hmm_context_steps","1",
         "--max_hmm_context_tokens","768"])
     builder.main()
     second_meta = json.loads((second/"alfworld_actions.metadata.json").read_text())
-    assert second_meta["hmm_context_steps"] == 2 and second_meta["max_hmm_context_tokens"] == 768
+    assert second_meta["hmm_context_steps"] == 1 and second_meta["max_hmm_context_tokens"] == 768
     assert second_meta["source_sha256"] == metadata["source_sha256"]
     second_dev = torch.load(second/"alfworld_actions.dev",weights_only=True)
     second_spans = json.loads((second/"alfworld_actions.dev.spans.json").read_text())

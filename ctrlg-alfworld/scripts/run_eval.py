@@ -12,8 +12,11 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ctrlg_alfworld import SkillSet, run_episode
-from ctrlg_alfworld.backends import GenConfig, HFBackend
-from ctrlg_alfworld.experiment import condition_choices, get_condition
+from ctrlg_alfworld.backends import GenConfig, HFBackend, VLLMBackend
+from ctrlg_alfworld.experiment import (
+    DEFAULT_HMM_ALPHA, DEFAULT_HMM_CONTEXT_STEPS, condition_choices, get_condition,
+)
+from ctrlg_alfworld.telemetry import summarize_phase_telemetry
 from ctrlg_alfworld.prompts import PROMPT_FORMAT
 from ctrlg_alfworld.hmm_context import HMM_CONTEXT_FORMAT, HMM_SEQUENCE_FORMAT
 from ctrlg_alfworld.provenance import (
@@ -27,6 +30,26 @@ from ctrlg_alfworld.provenance import (
 
 ROOT = Path(__file__).resolve().parents[1]
 HMM_TRAINING_METADATA = "training_data_metadata.json"
+
+
+def read_episode_subset(path: Path, count: int) -> tuple[list[int], list[str]]:
+    """One-based reset numbers and game identities in the original split order."""
+    numbers, games = [], []
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        number, _, game = line.partition("\t")
+        parts = Path(game).parts
+        if (not number.isdecimal() or len(parts) != 3 or parts[-1] != "game.tw-pddl"
+                or ".." in parts or game != "/".join(parts) or Path(game).is_absolute()):
+            raise ValueError(f"{path}:{line_number}: expected NUMBER<TAB>task/trial/game.tw-pddl")
+        if int(number) <= (numbers[-1] if numbers else 0):
+            raise ValueError(f"{path}:{line_number}: episode numbers must be positive and increasing")
+        if game in games:
+            raise ValueError(f"{path}:{line_number}: duplicate game {game}")
+        numbers.append(int(number))
+        games.append(game)
+    if not numbers or len(numbers) != count:
+        raise ValueError(f"Expected {count} selected episodes, found {len(numbers)} in {path}")
+    return numbers, games
 
 
 def resolve_hmm_path(
@@ -45,10 +68,12 @@ def resolve_hmm_path(
 
 def validate_hmm_provenance(
     hmm_path: str | None, *, skillset: SkillSet, model: str,
-    hmm_context_steps=1, max_hmm_context_tokens=1024,
+    hmm_context_steps=DEFAULT_HMM_CONTEXT_STEPS, max_hmm_context_tokens=1024,
+    enable_thinking: bool = True, allow_hmm_thinking_mismatch: bool = False,
     allow_skills_mismatch: bool = False,
+    allow_hmm_prompt_mismatch: bool = False,
 ) -> tuple[str | None, dict | None]:
-    """Validate joint-HMM provenance, optionally allowing a different skill hash."""
+    """Validate joint-HMM provenance before loading a checkpoint."""
 
     if hmm_path is None:
         return None, None
@@ -86,16 +111,34 @@ def validate_hmm_provenance(
         for key, value in expected.items()
         if metadata.get(key) != value
         and not (key == "skills_sha256" and allow_skills_mismatch)
+        and not (key == "prompt_format" and allow_hmm_prompt_mismatch)
     ]
+    training_thinking = metadata.get("enable_thinking", True)
+    if type(training_thinking) is not bool:
+        mismatches.append("enable_thinking must be a boolean")
+    elif training_thinking != enable_thinking:
+        message = f"enable_thinking: checkpoint={training_thinking}, evaluation={enable_thinking}"
+        if allow_hmm_thinking_mismatch:
+            print(f"Warning: {message}", file=sys.stderr)
+        else:
+            mismatches.append(message + " (use --allow-hmm-thinking-mismatch for a transfer ablation)")
     if mismatches:
         raise ValueError("HMM provenance mismatch: " + "; ".join(mismatches))
+    if metadata.get("prompt_format") != PROMPT_FORMAT:
+        print(f"Warning: using HMM training prompt_format={metadata.get('prompt_format')!r} "
+              f"with evaluation prompt_format={PROMPT_FORMAT!r}", file=sys.stderr)
     return str(metadata_path.resolve()), metadata
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
+    parser.add_argument("--backend", choices=["vllm", "hf"], default="vllm")
+    parser.add_argument("--base_url", default="http://localhost:8000/v1")
+    parser.add_argument("--server_manifest")
     parser.add_argument("--hmm", default=None)
+    parser.add_argument("--allow-hmm-thinking-mismatch", action="store_true",
+                        help="Allow deliberate transfer between thinking modes")
     parser.add_argument("--condition", required=True, choices=condition_choices())
     parser.add_argument("--config", default=str(ROOT / "configs/config_tw.yaml"))
     parser.add_argument("--skills", default=str(ROOT / "templates/SKILLS.md"))
@@ -104,11 +147,20 @@ def main():
         help="Allow an HMM trained with a different skills_sha256; retain all other provenance checks",
     )
     parser.add_argument(
+        "--allow-hmm-prompt-mismatch", action="store_true",
+        help="Allow an HMM collected with a different LLM prompt_format; retain all other provenance checks",
+    )
+    parser.add_argument(
         "--split",
         default="eval_out_of_distribution",
         choices=["eval_in_distribution", "eval_out_of_distribution"],
     )
     parser.add_argument("--num_episodes", type=int, default=134)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--expected_gamefiles", type=Path,
+                           help="Verify the first N resets against a manifest with one path per line")
+    selection.add_argument("--episode_subset", type=Path,
+                           help="Evaluate selected resets only, using NUMBER<TAB>task/trial/game.tw-pddl")
     parser.add_argument("--max_steps", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -124,7 +176,10 @@ def main():
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--rollout_temperature", type=float, default=0.7)
     parser.add_argument("--max_hmm_prefix_tokens", type=int, default=None)
-    parser.add_argument("--hmm_context_steps", type=int, default=1)
+    for phase in ("state", "action"):
+        parser.add_argument(f"--{phase}_hmm_alpha", type=float,
+                            help=f"Scale {phase} guidance (default {DEFAULT_HMM_ALPHA})")
+    parser.add_argument("--hmm_context_steps", type=int, default=DEFAULT_HMM_CONTEXT_STEPS)
     parser.add_argument("--max_hmm_context_tokens", type=int, default=1024)
     parser.add_argument("--sample_actions", action="store_true")
     parser.add_argument("--sample_head", action="store_true")
@@ -139,6 +194,30 @@ def main():
     args = parser.parse_args()
 
     condition = get_condition(args.condition)
+    if args.num_episodes < 0:
+        parser.error("--num_episodes must be nonnegative")
+    if args.max_hmm_prefix_tokens is not None and args.max_hmm_prefix_tokens < 0:
+        parser.error("--max_hmm_prefix_tokens must be nonnegative")
+    action_guided = condition.use_hmm and args.max_hmm_prefix_tokens != 0
+    for phase in ("state", "action"):
+        alpha = getattr(args, f"{phase}_hmm_alpha")
+        if alpha is None:
+            continue
+        if not 0 < alpha <= 1:
+            parser.error(f"--{phase}_hmm_alpha must be in (0, 1]")
+        if not condition.use_hmm or (phase == "action" and not action_guided):
+            parser.error(f"--{phase}_hmm_alpha requires {phase} HMM guidance")
+    expected_games = None
+    episode_numbers = range(1, args.num_episodes + 1)
+    if args.episode_subset:
+        try:
+            episode_numbers, expected_games = read_episode_subset(args.episode_subset, args.num_episodes)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+    elif args.expected_gamefiles:
+        expected_games = args.expected_gamefiles.read_text(encoding="utf-8").splitlines()
+        if len(expected_games) < args.num_episodes or any(len(Path(g).parts) != 3 for g in expected_games):
+            parser.error("--expected_gamefiles requires at least one task/trial/game.tw-pddl per episode")
     skillset = SkillSet.from_file(args.skills)
     try:
         hmm_path = resolve_hmm_path(
@@ -150,6 +229,9 @@ def main():
                 hmm_path, skillset=skillset, model=args.model,
                 hmm_context_steps=args.hmm_context_steps, max_hmm_context_tokens=args.max_hmm_context_tokens,
                 allow_skills_mismatch=args.allow_skills_mismatch,
+                allow_hmm_prompt_mismatch=args.allow_hmm_prompt_mismatch,
+                enable_thinking=args.thinking == "on",
+                allow_hmm_thinking_mismatch=args.allow_hmm_thinking_mismatch,
             )
         )
     except ValueError as exc:
@@ -171,6 +253,8 @@ def main():
     # separate Slurm array jobs receive the same ordered episode manifest.
     env_factory.game_files = sorted(env_factory.game_files)
     env_factory.num_games = len(env_factory.game_files)
+    if args.episode_subset and episode_numbers[-1] > env_factory.num_games:
+        parser.error(f"Selected episode {episode_numbers[-1]} exceeds split size {env_factory.num_games}")
     env = env_factory.init_env(batch_size=1)
 
     generation_config = GenConfig(
@@ -184,26 +268,29 @@ def main():
         temperature=args.temperature,
         rollout_temperature=args.rollout_temperature,
         seed=args.seed,
+        state_hmm_alpha=args.state_hmm_alpha or DEFAULT_HMM_ALPHA,
+        action_hmm_alpha=args.action_hmm_alpha or DEFAULT_HMM_ALPHA,
         max_hmm_prefix_tokens=args.max_hmm_prefix_tokens,
         hmm_context_steps=args.hmm_context_steps, max_hmm_context_tokens=args.max_hmm_context_tokens,
     )
-    backend = HFBackend(
-        args.model,
-        hmm_path=hmm_path,
-        device=args.device,
-        dtype=getattr(torch, args.dtype),
-        gen_config=generation_config,
-    )
+    backend = (VLLMBackend(args.model, base_url=args.base_url,
+        hmm_path=hmm_path, server_manifest=args.server_manifest,
+        gen_config=generation_config) if args.backend == "vllm" else
+        HFBackend(args.model, hmm_path=hmm_path, device=args.device,
+                  dtype=getattr(torch, args.dtype), gen_config=generation_config))
 
     output_directory = Path(args.out)
     output_directory.mkdir(parents=True, exist_ok=True)
     episodes_path = output_directory / f"eval_{condition.name.value}.jsonl"
     summary_path = output_directory / f"summary_{condition.name.value}.json"
+    if episodes_path.exists() or summary_path.exists():
+        parser.error("evaluation artifacts already exist; choose a fresh --out directory")
 
     per_type = defaultdict(lambda: [0, 0])
     rule_activations = Counter()
     rule_violations = Counter()
     episode_gamefiles = []
+    phase_measurements = []
     state_hmm_steps = 0
     context_truncated_steps = 0
     state_hmm_skips = Counter()
@@ -238,10 +325,16 @@ def main():
     }
 
     track_cuda_memory = (
-        str(args.device).startswith("cuda") and torch.cuda.is_available()
+        args.backend == "hf" and str(args.device).startswith("cuda") and torch.cuda.is_available()
     )
     with open(episodes_path, "w") as output_file:
-        for episode_index in range(args.num_episodes):
+        previous_number = 0
+        for episode_index, number in enumerate(episode_numbers):
+            # TextWorld shuffles the registered games. Preserve the full split and
+            # advance past unselected resets without decoding or recording them.
+            for _ in range(previous_number + 1, number):
+                env.reset()
+            previous_number = number
             if track_cuda_memory:
                 torch.cuda.reset_peak_memory_stats(args.device)
             record = run_episode(
@@ -252,7 +345,9 @@ def main():
                 max_steps=args.max_steps,
                 greedy_head=not args.sample_head,
                 verbose=args.verbose,
+                expected_gamefile=expected_games[episode_index] if expected_games is not None else None,
             )
+            phase_measurements.extend(step.phase_telemetry for step in record.steps)
             output_file.write(json.dumps(record.to_dict()) + "\n")
             output_file.flush()
             episode_gamefiles.append(record.gamefile)
@@ -325,6 +420,11 @@ def main():
         "model": args.model,
         "tokenizer": args.model,
         "prompt_format": PROMPT_FORMAT,
+        "backend": args.backend,
+        "server_runtime": backend.runtime_info if args.backend == "vllm" else None,
+        "sampling_defaults": backend.sampling_defaults if args.backend == "vllm" else None,
+        "cache_verification": backend.cache_verification if args.backend == "vllm" else None,
+        "phase_telemetry": summarize_phase_telemetry(phase_measurements),
         "hmm": hmm_path,
         "enable_thinking": generation_config.enable_thinking,
         "hmm_sha256": artifact_sha256(hmm_path) if hmm_path else None,
@@ -332,13 +432,17 @@ def main():
         "state_hmm_skip_reasons": dict(state_hmm_skips),
         "action_hmm_skip_reasons": dict(action_hmm_skips),
         "hmm_context_truncated_steps": context_truncated_steps,
-        "hmm_scope": "state_and_action" if condition.use_hmm else "none",
+        "hmm_scope": "state_and_action" if action_guided else "state_only" if condition.use_hmm else "none",
+        "state_hmm_alpha": generation_config.state_hmm_alpha if condition.use_hmm else None,
+        "action_hmm_alpha": generation_config.action_hmm_alpha if action_guided else None,
         "hmm_training_metadata": hmm_training_metadata,
         "hmm_training_metadata_sha256": (
             file_sha256(hmm_training_metadata) if hmm_training_metadata else None
         ),
         "hmm_provenance": hmm_provenance,
         "allow_skills_mismatch": args.allow_skills_mismatch,
+        "allow_hmm_prompt_mismatch": args.allow_hmm_prompt_mismatch,
+        "allow_hmm_thinking_mismatch": args.allow_hmm_thinking_mismatch,
         "split": args.split,
         "seed": args.seed,
         "max_steps": args.max_steps,
@@ -422,6 +526,8 @@ def main():
             for key, (successes, count) in sorted(per_type.items())
         },
     }
+    if args.episode_subset:
+        summary["episode_numbers"] = episode_numbers
     with open(summary_path, "w") as summary_file:
         json.dump(summary, summary_file, indent=2)
     print(json.dumps(summary["metrics"], indent=2))

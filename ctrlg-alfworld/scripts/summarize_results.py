@@ -3,6 +3,8 @@
 python ctrlg-alfworld/scripts/summarize_results.py --results results/alfworld/grid_4b --out results/alfworld/grid_4b/grid_summary.json
 
 Flat three-condition and legacy two-condition result directories are supported.
+Grid reports require k8 and prompt_only; k4 is omitted with a notice when its
+summary is missing. Mask-only is included when its directory is present.
 Sibling eval_<condition>.jsonl files supply episode-level and paired statistics.
 Without those files, only recorded aggregate metrics are reported; unavailable
 episode statistics and paired comparisons are null. Gamefile lists are used for
@@ -24,6 +26,7 @@ from statistics import mean, median
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ctrlg_alfworld.experiment import condition_choices, get_condition
+from ctrlg_alfworld.telemetry import summarize_phase_telemetry
 from ctrlg_alfworld.prompts import PROMPT_FORMAT
 from ctrlg_alfworld.hmm_context import HMM_CONTEXT_FORMAT, HMM_SEQUENCE_FORMAT
 
@@ -38,11 +41,11 @@ GRID_ARMS = {
 
 
 COMPARABILITY_FIELDS = (
-    "model", "tokenizer", "prompt_format", "split", "seed", "max_steps", "beam_size", "max_thought_tokens",
+    "backend", "sampling_defaults", "model", "tokenizer", "prompt_format", "split", "seed", "max_steps", "beam_size", "max_thought_tokens",
     "hmm_sequence_format", "hmm_context_format", "hmm_context_steps", "max_hmm_context_tokens",
     "max_state_tokens",
     "max_action_tokens", "min_action_tokens", "temperature",
-    "rollout_temperature", "max_hmm_prefix_tokens", "num_episodes",
+    "rollout_temperature", "num_episodes",
     "sample_actions", "sample_head", "device",
     "dtype", "config_sha256", "skills_sha256", "schema_version",
     "policy_version", "source_tree_sha256",
@@ -122,6 +125,8 @@ def load_episodes(path: Path, summary: dict) -> list[dict] | None:
                 raise ValueError(f"{location}: expected an episode with boolean success")
             if not isinstance(episode.get("gamefile"), str) or not isinstance(episode.get("task_key"), str):
                 raise ValueError(f"{location}: expected gamefile and task_key strings")
+            if episode.get("prompt_format") != PROMPT_FORMAT:
+                raise ValueError(f"{location}: old/mixed prompt_format; do not relabel existing results")
             steps = episode.get("steps")
             if not isinstance(steps, list) or any(not isinstance(step, dict) for step in steps):
                 raise ValueError(f"{location}: expected a list of step objects")
@@ -149,7 +154,7 @@ def load_episodes(path: Path, summary: dict) -> list[dict] | None:
                 **{field: episode[field] for field in ("gamefile", "task_key", "success", "num_steps")},
                 "steps": [
                     {field: step[field] for field in RESOURCE_FIELDS + (
-                        "action_was_admissible", "policy_fallback_reason",
+                        "action_was_admissible", "policy_fallback_reason", "phase_telemetry",
                     ) if field in step}
                     for step in steps
                 ],
@@ -272,6 +277,7 @@ def summarize_condition(summary: dict, episodes: list[dict] | None) -> dict:
         metrics.update(episode_totals(episodes))
     add_averages(metrics)
     result = {field: metrics[field] for field in METRIC_NAMES if field in metrics}
+    result["phase_telemetry"] = (summarize_phase_telemetry([step.get("phase_telemetry") for episode in episodes for step in episode["steps"]]) if episodes is not None else summary.get("phase_telemetry"))
     result["episode_details_available"] = episodes is not None
     result["episode_statistics"] = (
         summarize_episodes(episodes, summary["max_steps"]) if episodes is not None else None
@@ -335,10 +341,22 @@ def compare_episodes(
     }
 
 
+def guidance_settings(summary: dict) -> dict:
+    """Recover the effective scope for pre-alpha runs, including the zero-prefix ablation."""
+    state_only = summary.get("max_hmm_prefix_tokens") == 0
+    return {
+        "hmm_scope": "state_only" if state_only else "state_and_action",
+        "state_hmm_alpha": summary.get("state_hmm_alpha", 1.0),
+        "action_hmm_alpha": None if state_only else summary.get("action_hmm_alpha", 1.0),
+        "max_hmm_prefix_tokens": summary.get("max_hmm_prefix_tokens"),
+    }
+
+
 def validate_comparable(
     summaries: dict[str, dict], *, hmm_context_steps: int | None = None,
     allow_source_mismatch: bool = False,
     allow_skills_mismatch: bool = False,
+    allow_hmm_prompt_mismatch: bool = False,
 ) -> None:
     """Validate matched conditions, allowing the grid's HMM context length."""
 
@@ -366,8 +384,19 @@ def validate_comparable(
         if candidate.get("condition") != condition:
             problems.append(f"{condition}: expected condition {condition!r}")
         expected = get_condition(condition)
+        if not expected.use_hmm and any(candidate.get(f"{p}_hmm_alpha") is not None for p in ("state", "action")):
+            problems.append(f"{condition}: unexpected HMM alpha on an unguided arm")
         if candidate["prompt_format"] != PROMPT_FORMAT:
             problems.append(f"{condition}: expected prompt_format {PROMPT_FORMAT!r}")
+        if candidate.get("backend") == "vllm":
+            runtime = candidate.get("server_runtime") or {}
+            from ctrlg_alfworld.vllm_guidance import VLLM_VERSION
+            if runtime.get("vllm_version") != VLLM_VERSION or not runtime.get("enable_prefix_caching"):
+                problems.append(f"{condition}: vLLM runtime/cache provenance is incompatible")
+            baseline_runtime = baseline.get("server_runtime") or {}
+            for key in ("model", "vllm_version", "mamba_cache_mode", "max_model_len", "tensor_parallel_size", "async_scheduling"):
+                if runtime.get(key) != baseline_runtime.get(key):
+                    problems.append(f"{condition}: server runtime {key} differs from state_prompt")
         expected_factors = {
             "use_state": True,
             "use_state_dfa": expected.use_state_dfa,
@@ -423,6 +452,8 @@ def validate_comparable(
     for field in ("model", "tokenizer", "prompt_format", "skills_sha256", "schema_version", "policy_version"):
         if field == "skills_sha256" and allow_skills_mismatch:
             continue
+        if field == "prompt_format" and allow_hmm_prompt_mismatch:
+            continue
         if provenance.get(field) != candidate.get(field):
             problems.append(f"state_ctrlg: HMM provenance {field} mismatch")
     if provenance.get("no_oracle_filtering") is not True:
@@ -436,8 +467,25 @@ def validate_comparable(
             problems.append(f"state_ctrlg: HMM provenance {field} mismatch")
     if provenance.get("hmm_sequence_format") != HMM_SEQUENCE_FORMAT or provenance.get("hmm_context_format") != HMM_CONTEXT_FORMAT:
         problems.append("state_ctrlg: obsolete HMM sequence/context format")
-    if candidate.get("hmm_scope") != "state_and_action":
-        problems.append("state_ctrlg: expected state and action HMM guidance")
+    training_thinking = provenance.get("enable_thinking", True)
+    if type(training_thinking) is not bool:
+        problems.append("state_ctrlg: invalid training enable_thinking")
+    elif (training_thinking != candidate.get("enable_thinking", True)
+          and candidate.get("allow_hmm_thinking_mismatch") is not True):
+        problems.append("state_ctrlg: HMM thinking mode differs without an explicit transfer override")
+    settings = guidance_settings(candidate)
+    # Old summaries always said state_and_action even when the prefix cap disabled it.
+    legacy_scope = settings["hmm_scope"] == "state_only" and candidate.get("hmm_scope") == "state_and_action"
+    if not legacy_scope and candidate.get("hmm_scope") != settings["hmm_scope"]:
+        problems.append("state_ctrlg: inconsistent hmm_scope and max_hmm_prefix_tokens")
+    for phase in ("state", "action"):
+        if phase == "action" and settings["hmm_scope"] == "state_only":
+            if candidate["metrics"].get("hmm_applied_rate", 0) != 0:
+                problems.append("state_ctrlg: action guidance applied during state-only evaluation")
+            continue
+        alpha = settings[f"{phase}_hmm_alpha"]
+        if type(alpha) not in (int, float) or not 0 < alpha <= 1:
+            problems.append(f"state_ctrlg: invalid {phase}_hmm_alpha")
     if problems:
         raise ValueError(
             "condition summaries are not a comparable matched pair:\n- "
@@ -448,11 +496,17 @@ def validate_comparable(
 def validate_grid(
     summaries: dict[str, dict], *, allow_source_mismatch: bool = False,
     allow_skills_mismatch: bool = False,
+    allow_hmm_prompt_mismatch: bool = False,
 ) -> None:
-    # Historical grids have no mask-only arm. Validate it when supplied.
-    missing = [arm for arm in GRID_ARMS if arm != "mask_only" and arm not in summaries]
+    # k4 and the historical mask-only control are optional; validate when supplied.
+    missing = [arm for arm in ("k8", "prompt_only") if arm not in summaries]
     if missing:
         raise ValueError(f"missing grid arms: {', '.join(missing)}")
+    if "k4" in summaries:
+        k8 = guidance_settings(summaries["k8"])
+        for key, value in guidance_settings(summaries["k4"]).items():
+            if value != k8[key]:
+                raise ValueError(f"k4: {key} differs from k8")
     for arm, (condition, context_steps) in GRID_ARMS.items():
         if condition == "state_prompt" or arm not in summaries:
             continue
@@ -462,6 +516,7 @@ def validate_grid(
                 hmm_context_steps=context_steps,
                 allow_source_mismatch=allow_source_mismatch,
                 allow_skills_mismatch=allow_skills_mismatch,
+                allow_hmm_prompt_mismatch=allow_hmm_prompt_mismatch,
             )
         except ValueError as exc:
             raise ValueError(f"{arm}: {exc}") from exc
@@ -471,7 +526,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--results", required=True,
-        help="Grid root containing k8/, k4/, prompt_only/, and mask_only/ (or a flat condition directory)",
+        help="Grid root containing k8/ and prompt_only/, with optional k4/ and mask_only/ (or a flat condition directory)",
     )
     parser.add_argument("--out", default=None)
     parser.add_argument(
@@ -481,6 +536,10 @@ def main():
     parser.add_argument(
         "--allow-skills-mismatch", action="store_true",
         help="Allow HMM training skills_sha256 to differ from evaluation; evaluation arms must still match",
+    )
+    parser.add_argument(
+        "--allow-hmm-prompt-mismatch", action="store_true",
+        help="Allow a different HMM training prompt_format; evaluation arms must still use the current prompt",
     )
     args = parser.parse_args()
     root = Path(args.results)
@@ -496,6 +555,8 @@ def main():
         {condition: root / f"summary_{condition}.json" for condition in condition_choices()
          if condition != "state_mask" or (root / f"summary_{condition}.json").exists()}
     )
+    if is_grid and not paths["k4"].exists():
+        print(f"Skipping k4: missing condition summary: {paths.pop('k4')}", file=sys.stderr)
     summaries = {}
     for arm, path in paths.items():
         if not path.exists():
@@ -506,16 +567,23 @@ def main():
         validate_grid(
             summaries, allow_source_mismatch=args.allow_source_mismatch,
             allow_skills_mismatch=args.allow_skills_mismatch,
+            allow_hmm_prompt_mismatch=args.allow_hmm_prompt_mismatch,
         )
     else:
         validate_comparable(
             summaries, allow_source_mismatch=args.allow_source_mismatch,
             allow_skills_mismatch=args.allow_skills_mismatch,
+            allow_hmm_prompt_mismatch=args.allow_hmm_prompt_mismatch,
         )
     baseline = "prompt_only" if is_grid else "state_prompt"
-    treatments = ("k8", "k4") if is_grid else ("state_ctrlg",)
+    treatments = tuple(arm for arm in ("k8", "k4") if arm in summaries) if is_grid else ("state_ctrlg",)
     mask_arm = "mask_only" if is_grid else "state_mask"
     has_mask = mask_arm in summaries
+    if is_grid:
+        arm_count = {2: "two", 3: "three", 4: "four"}[len(summaries)]
+        design = f"matched {arm_count}-arm grid comparison"
+    else:
+        design = "matched three-condition comparison" if has_mask else "matched two-condition comparison"
 
     episodes = {
         arm: load_episodes(path.with_name(f"eval_{summaries[arm]['condition']}.jsonl"), summaries[arm])
@@ -526,8 +594,7 @@ def main():
     }
     output = {
         "report_schema_version": 3 if has_mask else 2,
-        "design": ("matched four-arm grid comparison" if is_grid else "matched three-condition comparison")
-        if has_mask else ("matched three-arm grid comparison" if is_grid else "matched two-condition comparison"),
+        "design": design,
         "estimand": ("hard masking minus prompt-only; each Ctrl-G arm minus hard masking" if has_mask else
                      "each Ctrl-G arm minus prompt_only" if is_grid else "state_ctrlg minus state_prompt"),
         "model": summaries[baseline]["model"],
@@ -555,7 +622,12 @@ def main():
         },
     }
     artifacts = {
-        arm: {"path": summaries[arm]["hmm"], "sha256": summaries[arm]["hmm_sha256"]}
+        arm: {
+            "path": summaries[arm]["hmm"], "sha256": summaries[arm]["hmm_sha256"],
+            "hmm_context_steps": summaries[arm]["hmm_context_steps"],
+            "training_enable_thinking": summaries[arm]["hmm_provenance"].get("enable_thinking", True),
+            **guidance_settings(summaries[arm]),
+        }
         for arm in treatments
     }
     effects = {
@@ -563,10 +635,7 @@ def main():
         for arm in treatments
     }
     if is_grid:
-        output["hmm_artifacts"] = {
-            arm: {**artifacts[arm], "hmm_context_steps": summaries[arm]["hmm_context_steps"]}
-            for arm in treatments
-        }
+        output["hmm_artifacts"] = artifacts
         output["ctrlg_effect"] = effects
     else:
         output["hmm_artifact"] = artifacts["state_ctrlg"]
@@ -606,6 +675,21 @@ def main():
             "matched_by_arm": {
                 arm: training_hash == evaluation_hash
                 for arm, training_hash in training_hashes.items()
+            },
+        }
+    if args.allow_hmm_prompt_mismatch:
+        evaluation_format = summaries[baseline]["prompt_format"]
+        training_formats = {
+            arm: summaries[arm]["hmm_provenance"].get("prompt_format")
+            for arm in treatments
+        }
+        output["hmm_prompt_validation"] = {
+            "allow_hmm_prompt_mismatch": True,
+            "evaluation_prompt_format": evaluation_format,
+            "hmm_training_prompt_format_by_arm": training_formats,
+            "matched_by_arm": {
+                arm: training_format == evaluation_format
+                for arm, training_format in training_formats.items()
             },
         }
     rendered = json.dumps(output, indent=2, allow_nan=False)

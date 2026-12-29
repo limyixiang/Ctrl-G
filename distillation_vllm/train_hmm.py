@@ -8,6 +8,7 @@ import torch.distributed as dist
 
 from tqdm import tqdm
 from ctrlg import HMM
+from ctrlg.checkpoints import CheckpointRetention, guarded_training
 from datetime import timedelta
 
 def apply_dropout(input_ids, dropout, vocab_size, eos_token_id):
@@ -17,18 +18,26 @@ def apply_dropout(input_ids, dropout, vocab_size, eos_token_id):
     return input_ids
 
 
+@guarded_training
 def train_hmm(rank, world_size,
     model_path, checkpoint, save_per_step,
     data_path, dataset, total_chunks, batch_size, sample_length,
-    em_schedule, log_file, dropout, pseudocount):
+    em_schedule, log_file, dropout, pseudocount, device=None, *,
+    allow_checkpoint_rollback=False, run_arguments=None):
 
-    device = f'cuda:{rank}'
+    device = device or f'cuda:{rank}'
 
     hmm_model = HMM.from_pretrained(f'{model_path}/checkpoint-{checkpoint}', map_location='cpu').to(device)
     hidden_states, vocab_size, eos_token_id = hmm_model.hidden_states, hmm_model.vocab_size, hmm_model.eos_token_id
     eps_cuda = torch.tensor([1e-7], device=device)
+    retention = (CheckpointRetention(model_path, checkpoint, log_file,
+                                     allow_checkpoint_rollback=allow_checkpoint_rollback)
+                 if rank == 0 else None)
+    if rank == 0 and run_arguments is not None:
+        with open(log_file, 'a+', encoding='utf-8') as fout:
+            fout.write(str(run_arguments) + '\n')
 
-    dev_data = torch.load(f'{args.data_path}/{dataset}.dev')[:, :sample_length]
+    dev_data = torch.load(f'{data_path}/{dataset}.dev')[:, :sample_length]
     dev_size = dev_data.shape[0]
     num_per_process = dev_data.shape[0] // world_size + 1
     dev_data = dev_data[rank * num_per_process: min(dev_data.shape[0], (rank+1) * num_per_process)]
@@ -36,20 +45,23 @@ def train_hmm(rank, world_size,
     for _, step_size in em_schedule:
         assert step_size <= total_chunks
 
+    def log_scores(checkpoint, train_ll, dev_ll):
+        msg = f'{checkpoint}\t{train_ll}\t{dev_ll}'
+        print(msg)
+        with open(log_file, 'a+', encoding='utf-8') as fout:
+            fout.write(msg + '\n')
+
     step_offset = checkpoint
+    dev_ll = hmm_model.loglikelihood(dev_data, batch_size)
+    dist.all_reduce(dev_ll, op=dist.ReduceOp.SUM)
+    scores = (-1.0, dev_ll.item() / dev_size)
+    if rank == 0:
+        if retention.best is not None and retention.best[0] != checkpoint:
+            log_scores(*retention.best)
+        log_scores(checkpoint, *scores)
+        retention.save(hmm_model, checkpoint, *scores, force=True)
     for step_count, step_size in em_schedule:
         for step_idx in range(0, step_count):
-            # evaluate ll
-            if step_offset == checkpoint:
-                dev_ll = hmm_model.loglikelihood(dev_data, batch_size)
-                torch.distributed.all_reduce(dev_ll, op=dist.ReduceOp.SUM)
-                if rank == 0:
-                    dev_ll = dev_ll.item() / dev_size
-                    msg = f'{checkpoint}\t{-1.0}\t{dev_ll}'
-                    print(msg)
-                    with open(log_file, 'a+') as fout:
-                        fout.write(msg + '\n')
-
             # get train_step for current step
             train_step = torch.cat([torch.load(f'{data_path}/{dataset}.train.{idx % total_chunks}')
                 for idx in range(step_offset, step_offset+step_size)], dim=0)
@@ -109,17 +121,17 @@ def train_hmm(rank, world_size,
                 train_ll = train_ll.item() / dev_size
                 dev_ll = dev_ll.item() / dev_size
                 ckpt = step_offset + step_size
-                msg = f'{ckpt}\t{train_ll}\t{dev_ll}'
-                print(msg)
-                with open(log_file, 'a+') as fout:
-                    fout.write(msg + '\n')
-
-                if ckpt % save_per_step == 0 and ckpt != 0:
-                    hmm_model.save_pretrained(f'{model_path}/checkpoint-{ckpt}')
+                scores = (train_ll, dev_ll)
+                log_scores(ckpt, *scores)
+                retention.save(hmm_model, ckpt, *scores,
+                               force=ckpt % save_per_step == 0 and ckpt != 0)
 
             step_offset += step_size
 
             torch.cuda.empty_cache()
+
+    if rank == 0:
+        retention.save(hmm_model, step_offset, *scores, force=True)
 
 
 if __name__ == '__main__':
@@ -127,7 +139,10 @@ if __name__ == '__main__':
 
     arg_parser.add_argument('--model_path', default='', type=str)
     arg_parser.add_argument('--checkpoint', default=50, type=int)
-    arg_parser.add_argument('--save_per_step', default=150, type=int)
+    arg_parser.add_argument('--allow_checkpoint_rollback', action='store_true',
+                            help='Allow resume behind newer checkpoints; retention may prune them.')
+    arg_parser.add_argument('--save_per_step', default=150, type=int,
+                            help='Periodic save interval; retain only latest and best dev-NLL checkpoints.')
 
     arg_parser.add_argument('--data_path', default='', type=str)
     arg_parser.add_argument('--dataset', default='', type=str)
@@ -146,13 +161,10 @@ if __name__ == '__main__':
     rank = int(os.environ["LOCAL_RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
 
-    if rank == 0:
-        with open(args.log_file, 'a+') as fout:
-            fout.write(str(vars(args)) + '\n')
-
     em_schedule = [tuple([int(y) for y in x.split(',')]) for x in args.em_schedule.split(';') if x != '']
 
     train_hmm(rank, world_size,
         args.model_path, args.checkpoint, args.save_per_step,
         args.data_path, args.dataset, args.total_chunks, args.batch_size, args.sample_length,
-        em_schedule, args.log_file, args.dropout, args.pseudocount)
+        em_schedule, args.log_file, args.dropout, args.pseudocount,
+        allow_checkpoint_rollback=args.allow_checkpoint_rollback, run_arguments=vars(args))

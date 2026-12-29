@@ -131,6 +131,12 @@ The sampler writes three splits next to `OUTPUT_DIR`: `.dev`, `.lvd`
 
 - The vLLM server serves fp16; LVD embedding extraction reloads the model in
   fp32 to recover hidden states accurately.
+- HMM training retains only the latest saved checkpoint and the checkpoint with
+  the lowest development NLL. New best scores trigger an immediate save; the final
+  step is always saved. Keep `train.log` when resuming to preserve the earlier best.
+  If its score cannot be recovered, inherited checkpoints are protected. Use a
+  fresh model directory for step zero. Choosing a step older than the newest
+  saved checkpoint requires `--allow_checkpoint_rollback` and can prune later steps.
 - `alpha` (in the `ctrlg` logits processor) scales the HMM's influence during
   constrained generation — see [`../ctrlg/utils.py`](../ctrlg/utils.py).
 - Example model paths in the scripts (`/path/to/your/model_or_checkpoint`) are

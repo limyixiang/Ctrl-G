@@ -4,7 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
@@ -21,8 +21,9 @@ def summaries():
         "hmm_sequence_format": "context_state_action_censored_v1",
         "hmm_context_format": "observable_trajectory_json_v1",
         "hmm_context_steps": 1, "max_hmm_context_tokens": 1024,
+        "backend": "hf", "sampling_defaults": None,
         "model": "m", "tokenizer": "m",
-        "prompt_format": "state_with_persistent_history_no_oracle_v1",
+        "prompt_format": "canonical_action_observation_v2",
         "split": "eval_out_of_distribution", "seed": 42,
         "max_steps": 50, "beam_size": 8, "max_thought_tokens": 1024,
         "max_state_tokens": 512, "max_action_tokens": 32,
@@ -65,7 +66,7 @@ def summaries():
                 "hmm_context_steps": 1, "max_hmm_context_tokens": 1024,
                 "selection_policy": "all_observed_attempts",
             "model": "m", "tokenizer": "m",
-            "prompt_format": "state_with_persistent_history_no_oracle_v1",
+            "prompt_format": "canonical_action_observation_v2",
         },
     }
     return {"state_prompt": baseline, "state_ctrlg": treatment}
@@ -93,6 +94,7 @@ def mask_summary():
 
 def episode_record(gamefile, success, num_steps, *, task_key="put", bad_actions=0):
     return {
+        "prompt_format": "canonical_action_observation_v2",
         "gamefile": gamefile, "task_key": task_key, "success": success,
         "num_steps": num_steps,
         "steps": [
@@ -164,6 +166,10 @@ class SummaryTests(unittest.TestCase):
                 validate(values)
             for value in values.values():
                 value["enable_thinking"] = False
+            with self.assertRaisesRegex(ValueError, "thinking mode"):
+                validate(values)
+            for value in values.values():
+                value["allow_hmm_thinking_mismatch"] = True
             validate(values)
 
     def test_mask_arm_requires_matched_constraints_settings_and_no_hmm(self):
@@ -255,6 +261,48 @@ class SummaryTests(unittest.TestCase):
         values["state_ctrlg"]["hmm_provenance"]["prompt_format"] = legacy
         with self.assertRaisesRegex(ValueError, "prompt_format"):
             module.validate_comparable(values)
+        with self.assertRaisesRegex(ValueError, "prompt_format"):
+            module.validate_comparable(values, allow_hmm_prompt_mismatch=True)
+
+    def test_hmm_prompt_override_reports_original_formats_and_keeps_other_checks(self):
+        legacy = "decision_with_persistent_history_no_oracle_v1"
+        for grid in (False, True):
+            with self.subTest(grid=grid), tempfile.TemporaryDirectory() as directory:
+                values = grid_summaries() if grid else summaries()
+                treatments = ("k8", "k4") if grid else ("state_ctrlg",)
+                validate = module.validate_grid if grid else module.validate_comparable
+                for arm in treatments:
+                    values[arm]["hmm_provenance"]["prompt_format"] = legacy
+                    values[arm]["hmm_provenance"]["skills_sha256"] = "old-skills"
+                with self.assertRaisesRegex(ValueError, "prompt_format"):
+                    validate(values, allow_skills_mismatch=True)
+                validate(values, allow_skills_mismatch=True, allow_hmm_prompt_mismatch=True)
+                root = Path(directory)
+                self.write_summaries(root, values, grid=grid)
+                output = self.run_main(root, "--allow-skills-mismatch", "--allow-hmm-prompt-mismatch")
+                self.assertEqual(output["hmm_prompt_validation"], {
+                    "allow_hmm_prompt_mismatch": True,
+                    "evaluation_prompt_format": "canonical_action_observation_v2",
+                    "hmm_training_prompt_format_by_arm": dict.fromkeys(treatments, legacy),
+                    "matched_by_arm": dict.fromkeys(treatments, False),
+                })
+                for field, invalid in (
+                    ("model", "other-model"), ("tokenizer", "other-tokenizer"),
+                    ("schema_version", 2), ("policy_version", 2),
+                    ("no_oracle_filtering", False), ("constrained_state_collection", True),
+                    ("hmm_sequence_format", "old-format"), ("hmm_context_format", "old-context"),
+                    ("hmm_context_steps", 2), ("max_hmm_context_tokens", 512),
+                    ("selection_policy", "executed_sample_only"), ("skills_sha256", None),
+                ):
+                    with self.subTest(field=field):
+                        broken = deepcopy(values)
+                        broken[treatments[0]]["hmm_provenance"][field] = invalid
+                        with self.assertRaises(ValueError):
+                            validate(broken, allow_skills_mismatch=True, allow_hmm_prompt_mismatch=True)
+                broken = deepcopy(values)
+                broken[treatments[0]]["prompt_format"] = legacy
+                with self.assertRaisesRegex(ValueError, "prompt_format"):
+                    validate(broken, allow_skills_mismatch=True, allow_hmm_prompt_mismatch=True)
 
     def test_manifest_mismatch_rejected(self):
         values = summaries()
@@ -344,14 +392,107 @@ class SummaryTests(unittest.TestCase):
             self.assertEqual(output["ctrlg_effect"][arm]["mean_action_latency_seconds"], latency_delta)
             self.assertEqual(output["hmm_artifacts"][arm], {
                 "path": f"checkpoint_{arm}", "sha256": f"hash_{arm}",
-                "hmm_context_steps": steps,
+                "hmm_context_steps": steps, "training_enable_thinking": True,
+                "hmm_scope": "state_and_action", "max_hmm_prefix_tokens": None,
+                "state_hmm_alpha": 1.0, "action_hmm_alpha": 1.0,
             })
         self.assertEqual(output["per_rule"]["k8"]["activations"], {"rule": 2})
         self.assertEqual(output["per_rule"]["k4"]["violations"], {"rule": 1})
         self.assertEqual(output["per_rule"]["prompt_only"]["violations"], {})
 
-    def test_grid_cli_requires_all_arm_files(self):
-        for arm in ("k8", "k4", "prompt_only"):
+    def test_report_preserves_guidance_and_detects_mixed_weights(self):
+        values = grid_summaries()
+        for arm in ("k8", "k4"):
+            values[arm].update(state_hmm_alpha=1.0, action_hmm_alpha=0.5)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_summaries(root, values)
+            output = self.run_main(root)
+        for arm in ("k8", "k4"):
+            artifact = output["hmm_artifacts"][arm]
+            self.assertEqual(artifact["state_hmm_alpha"], 1.0)
+            self.assertEqual(artifact["action_hmm_alpha"], 0.5)
+        values["k4"]["action_hmm_alpha"] = 1.0
+        with self.assertRaisesRegex(ValueError, "action_hmm_alpha"):
+            module.validate_grid(values)
+
+    def test_state_only_and_legacy_prefix_limit(self):
+        for scope in ("state_and_action", "state_only"):
+            values = summaries()
+            values["state_ctrlg"].update(max_hmm_prefix_tokens=0, hmm_scope=scope)
+            if scope == "state_only":
+                values["state_ctrlg"].update(state_hmm_alpha=0.5, action_hmm_alpha=None)
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.write_summaries(root, values, grid=False)
+                report = self.run_main(root)
+            self.assertEqual(report["hmm_artifact"]["hmm_scope"], "state_only")
+            self.assertIsNone(report["hmm_artifact"]["action_hmm_alpha"])
+
+    def test_grid_cli_without_k4_reports_only_available_arms(self):
+        for has_mask in (False, True):
+            for unfinished_k4 in (False, True):
+                with self.subTest(has_mask=has_mask, unfinished_k4=unfinished_k4), tempfile.TemporaryDirectory() as directory:
+                    episodes = {
+                        "prompt_only": [episode_record("a", True, 4), episode_record("b", False, 50)],
+                        "k8": [episode_record("a", True, 2), episode_record("b", True, 5)],
+                    }
+                    if has_mask:
+                        episodes["mask_only"] = [episode_record("a", True, 3), episode_record("b", True, 7)]
+                    values = evaluation_summaries(episodes)
+                    del values["k4"]
+                    values["k8"]["hmm_provenance"].update(
+                        skills_sha256="training-skills", prompt_format="training-prompt")
+                    root = Path(directory)
+                    self.write_summaries(root, values, episodes=episodes)
+                    if unfinished_k4:
+                        (root / "k4").mkdir()
+                        (root / "k4" / "eval_state_ctrlg.jsonl").write_text("unfinished trace")
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        output = self.run_main(root, "--allow-skills-mismatch",
+                                               "--allow-hmm-prompt-mismatch", "--allow-source-mismatch")
+                    self.assertIn("Skipping k4", stderr.getvalue())
+                    self.assertEqual(set(output["conditions"]), set(episodes))
+                    self.assertEqual(output["design"], f"matched {'three' if has_mask else 'two'}-arm grid comparison")
+                    self.assertEqual(output["report_schema_version"], 3 if has_mask else 2)
+                    for field in ("hmm_artifacts", "ctrlg_effect"):
+                        self.assertEqual(set(output[field]), {"k8"})
+                    self.assertEqual(output["hmm_artifacts"]["k8"]["hmm_context_steps"], 8)
+                    self.assertEqual(output["ctrlg_effect"]["k8"]["success_rate"], 0.5)
+                    self.assertEqual(output["paired_comparisons"]["k8"]["ctrlg_only_successes"], 1)
+                    self.assertEqual(set(output["source_tree_validation"]["sha256_by_arm"]), set(episodes))
+                    self.assertEqual(output["skills_validation"]["matched_by_arm"], {"k8": False})
+                    self.assertEqual(output["hmm_prompt_validation"]["matched_by_arm"], {"k8": False})
+                    if has_mask:
+                        self.assertEqual(set(output["hmm_effect"]), {"k8"})
+                        self.assertEqual(set(output["paired_hmm_comparisons"]), {"k8"})
+                        self.assertEqual(output["paired_hmm_comparisons"]["k8"]["both_successes"], 2)
+                        self.assertEqual(output["masking_effect"]["success_rate"], 0.5)
+                    else:
+                        self.assertNotIn("hmm_effect", output)
+
+    def test_grid_without_k4_still_validates_remaining_arms(self):
+        values = grid_summaries()
+        del values["k4"]
+        values["mask_only"] = mask_summary()
+        for arm in ("k8", "mask_only"):
+            with self.subTest(arm=arm):
+                broken = deepcopy(values)
+                broken[arm]["episode_gamefiles"] = ["b", "a"]
+                with self.assertRaisesRegex(ValueError, "ordered episode gamefiles differ"):
+                    module.validate_grid(broken)
+
+    def test_grid_cli_rejects_malformed_present_k4_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_summaries(root, grid_summaries())
+            (root / "k4" / "summary_state_ctrlg.json").write_text("unfinished JSON")
+            with self.assertRaises(json.JSONDecodeError):
+                self.run_main(root)
+
+    def test_grid_cli_requires_k8_and_prompt_only_files(self):
+        for arm in ("k8", "prompt_only"):
             with self.subTest(arm=arm), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 values = grid_summaries()
@@ -368,7 +509,9 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(output["design"], "matched two-condition comparison")
         self.assertEqual(output["estimand"], "state_ctrlg minus state_prompt")
         self.assertEqual(set(output["conditions"]), {"state_ctrlg", "state_prompt"})
-        self.assertEqual(output["hmm_artifact"], {"path": "h", "sha256": "hh"})
+        self.assertEqual(output["hmm_artifact"]["path"], "h")
+        self.assertEqual(output["hmm_artifact"]["sha256"], "hh")
+        self.assertEqual(output["hmm_artifact"]["action_hmm_alpha"], 1.0)
         self.assertEqual(output["ctrlg_effect"]["success_rate"], 0.0)
 
     def test_source_mismatch_requires_override_and_records_hashes(self):

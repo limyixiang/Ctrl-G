@@ -161,7 +161,65 @@ def test_training_logs_conditional_scores_on_same_rows_after_each_update(tmp_pat
     selected = select_best_checkpoint(log, model_path)
     assert selected['selection_metric'] == 'mean_output_conditional_dev_log_likelihood_per_attempt'
     assert selected['score_definitions'] == dict(train=trainer.CONDITIONAL_SCORE, dev=trainer.CONDITIONAL_SCORE)
-    assert selected['best_checkpoint'] == max((5, 7), key=lambda step: metrics[step]['dev_log_likelihood'])
+    best = max(metrics, key=lambda step: (metrics[step]['dev_log_likelihood'], step))
+    assert selected['best_checkpoint'] == best
+    assert {path.name for path in model_path.glob('checkpoint-*')} == {f'checkpoint-{best}', 'checkpoint-7'}
+
+
+@pytest.mark.parametrize('source', ['distillation/train_hmm.py', 'distillation_vllm/train_hmm.py'])
+def test_trainers_keep_best_nll_and_latest_across_resume(tmp_path, monkeypatch, source):
+    spec = importlib.util.spec_from_file_location('retention_trainer', SOURCE.parents[1] / source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    write_dataset(tmp_path)
+    model = small_hmm()
+    monkeypatch.setattr(module.HMM, 'from_pretrained', lambda *args, **kwargs: model)
+    monkeypatch.setattr(module.dist, 'all_reduce', lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, 'tqdm', lambda values: values)
+    model_path = tmp_path / 'model'
+    (model_path / 'checkpoint-0').mkdir(parents=True)
+    saved = []
+
+    def save(path):
+        saved.append(Path(path).name)
+        Path(path).mkdir()
+
+    def scores(dev_scores):
+        if source.startswith('distillation/'):
+            values = iter(dev_scores)
+            monkeypatch.setattr(module, 'evaluation_scores', lambda *args: (-10., next(values)))
+        else:
+            values = iter([dev_scores[0]] + [value for dev in dev_scores[1:] for value in (-10., dev)])
+            monkeypatch.setattr(model, 'loglikelihood', lambda *args: torch.tensor(next(values) * len(DEV)))
+
+    monkeypatch.setattr(model, 'save_pretrained', save)
+    log = tmp_path / 'train.log'
+    marker = "{'model_path': 'model', 'em_schedule': '5,1'}\n"
+    log.write_text(marker)
+    scores([-5., -4., -1., -3., -4., -6.])
+    module.train_hmm(0, 1, model_path, 0, 2, tmp_path, 'data', 3, 2, None,
+                     [(5, 1)], log, 0, .001, device='cpu')
+    assert saved == ['checkpoint-1', 'checkpoint-2', 'checkpoint-4', 'checkpoint-5']
+    assert {path.name for path in model_path.glob('checkpoint-*')} == {'checkpoint-2', 'checkpoint-5'}
+    assert select_best_checkpoint(log, model_path)['best_checkpoint'] == 2
+
+    with log.open('a') as output:
+        output.write(marker)
+    scores([-6., -7., -8.])
+    module.train_hmm(0, 1, model_path, 5, 2, tmp_path, 'data', 3, 2, None,
+                     [(2, 1)], log, 0, .001, device='cpu')
+    assert saved[-2:] == ['checkpoint-6', 'checkpoint-7']
+    assert {path.name for path in model_path.glob('checkpoint-*')} == {'checkpoint-2', 'checkpoint-7'}
+    assert select_best_checkpoint(log, model_path)['best_checkpoint'] == 2
+
+    # Deliberate rollback uses the same explicit flag in both trainer APIs.
+    # The known best remains recoverable from the preceding run's legacy log.
+    with log.open('a') as output:
+        output.write(marker)
+    scores([-1.])
+    module.train_hmm(0, 1, model_path, 2, 2, tmp_path, 'data', 3, 2, None,
+                     [], log, 0, .001, device='cpu', allow_checkpoint_rollback=True)
+    assert {path.name for path in model_path.glob('checkpoint-*')} == {'checkpoint-2'}
 
 
 def test_legacy_joint_scores_are_explicit_and_use_same_truncation(tmp_path, monkeypatch):
@@ -218,3 +276,38 @@ def test_conditional_likelihood_handles_mixed_contexts_censoring_and_padding():
         actual = float(model.conditional_loglikelihood(TRAIN, CONTEXTS, batch_size))
         assert actual == pytest.approx(expected, abs=3e-6)
         assert actual != pytest.approx(float(model.loglikelihood(TRAIN, batch_size)))
+
+
+@pytest.mark.parametrize('source', ['distillation/train_hmm.py', 'distillation_vllm/train_hmm.py'])
+@pytest.mark.parametrize('checkpoint', [0, 2])
+def test_reused_output_rejected_before_loading_or_logging(tmp_path, monkeypatch, source, checkpoint):
+    spec = importlib.util.spec_from_file_location('guarded_trainer', SOURCE.parents[1] / source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    (tmp_path / f'checkpoint-{checkpoint}').mkdir()
+    (tmp_path / 'checkpoint-8').mkdir()
+    log = tmp_path / 'train.log'
+    log.write_text('original log\n')
+    monkeypatch.setattr(module.HMM, 'from_pretrained', lambda *args, **kwargs: pytest.fail('loaded before guard'))
+    with pytest.raises(ValueError, match='step 0|allow_checkpoint_rollback'):
+        module.train_hmm(0, 1, tmp_path, checkpoint, 2, tmp_path, 'data', 3, 2, None,
+                         [], log, 0, .001, device='cpu', run_arguments={'model_path': str(tmp_path)})
+    assert log.read_text() == 'original log\n'
+    assert not (tmp_path / '.training.lock').exists()
+    assert (tmp_path / 'checkpoint-8').is_dir()
+
+
+def test_validation_disabled_trainer_rotates_latest_across_resumes(tmp_path, monkeypatch):
+    write_dataset(tmp_path)
+    model = small_hmm()
+    monkeypatch.setattr(trainer.HMM, 'from_pretrained', lambda *args, **kwargs: model)
+    monkeypatch.setattr(trainer.dist, 'all_reduce', lambda *args, **kwargs: None)
+    monkeypatch.setattr(trainer, 'tqdm', lambda values: values)
+    monkeypatch.setattr(trainer, 'evaluation_scores', lambda *args: pytest.fail('validation evaluated'))
+    monkeypatch.setattr(model, 'save_pretrained', lambda path: Path(path).mkdir())
+    output = tmp_path / 'model'
+    (output / 'checkpoint-2').mkdir(parents=True)
+    for initial in (2, 3, 4):
+        trainer.train_hmm(0, 1, output, initial, 100, tmp_path, 'data', 3, 2, None,
+                          [(1, 1)], output / 'train.log', 0, .001, device='cpu', validation=False)
+        assert {path.name for path in output.glob('checkpoint-*')} == {f'checkpoint-{initial + 1}'}

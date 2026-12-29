@@ -1,14 +1,14 @@
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 from .prompts import (
     Step,
-    SYSTEM_INSTRUCTION,
-    build_user_prompt,
-    render_prompt,
+    EpisodeHistory,
+    PROMPT_FORMAT,
     task_key_from_gamefile
 )
 from .hmm_context import build_hmm_context
-from .experiment import ExperimentCondition, get_condition
+from .experiment import DEFAULT_HMM_CONTEXT_STEPS, ExperimentCondition, get_condition
 from .skills import SkillSet
 from .constraints import (
     PolicyCompilationError,
@@ -93,6 +93,7 @@ class StepRecord:
     hmm_context_text: str = ""
     generated_eos_tokens: int = 0
     rejected_required_policies: dict[str, str] = field(default_factory=dict)
+    phase_telemetry: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -105,6 +106,7 @@ class EpisodeRecord:
     task_description: str
     steps: list[StepRecord] = field(default_factory=list)
     enable_thinking: bool = True
+    prompt_format: str = PROMPT_FORMAT
 
     def to_dict(self):
         return asdict(self)
@@ -117,6 +119,7 @@ def run_episode(
     max_steps: int = 50,
     greedy_head: bool = True,
     verbose: bool = False,
+    expected_gamefile: str | None = None,
 ) -> EpisodeRecord:
     condition = (
         condition
@@ -127,9 +130,9 @@ def run_episode(
     initial_obs, task_description = parse_initial_observation(ob[0])
 
     gamefile = info["extra.gamefile"][0]
+    if expected_gamefile is not None and Path(gamefile).parts[-3:] != Path(expected_gamefile).parts:
+        raise ValueError(f"Episode order mismatch: expected {expected_gamefile}, got {gamefile}")
     task_key = task_key_from_gamefile(gamefile)
-
-    system_prompt = SYSTEM_INSTRUCTION
 
     steps: list[Step] = []
     records: list[StepRecord] = []
@@ -138,33 +141,21 @@ def run_episode(
     obs = initial_obs
     cfg = getattr(backend, "cfg", None)
     enable_thinking = getattr(cfg, "enable_thinking", True)
-
-    # if verbose:
-        # print(initial_obs)
+    canonical = EpisodeHistory(backend.tokenizer, skillset.raw_markdown,
+        task_description, initial_obs, enable_thinking=enable_thinking)
 
     for t in range(max_steps):
         admissible_actions = list(info.get("admissible_commands", [[]])[0])
-        user_prompt = build_user_prompt(
-            skill_content=skillset.raw_markdown,
-            task_description=task_description,
-            initial_observation=initial_obs,
-            current_observation=obs,
-            obs_history=steps,
-            use_state=condition.use_state,
-            enable_thinking=enable_thinking,
-        )
-
-        prompt_text = render_prompt(backend.tokenizer, system_prompt, user_prompt,
-                                    enable_thinking=enable_thinking)
+        prompt_text = canonical.prompt()
         prompt_tokens = len(
             backend.tokenizer.encode(prompt_text, add_special_tokens=False)
         )
 
         if verbose and t == 0:
-            print(user_prompt)
+            print(prompt_text)
 
         context = build_hmm_context(backend.tokenizer, task_description, initial_obs,
-            obs, steps, k=getattr(cfg, "hmm_context_steps", 1),
+            obs, steps, k=getattr(cfg, "hmm_context_steps", DEFAULT_HMM_CONTEXT_STEPS),
             max_tokens=getattr(cfg, "max_hmm_context_tokens", 1024))
         turn = backend.generate_turn(
             prompt_text,
@@ -213,10 +204,12 @@ def run_episode(
 
         ob, reward, done, info = env.step([action])
         obs = process_ob(ob[0])
+        canonical.commit(action, obs)
 
         records.append(StepRecord(
             step=t,
             condition=condition.name.value,
+            phase_telemetry=turn.phase_telemetry,
             thought=turn.parsed.thought,
             state=turn.parsed.state,
             action=action,

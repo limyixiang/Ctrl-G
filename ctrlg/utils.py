@@ -478,6 +478,21 @@ class ConstraintLogitsProcessor(LogitsProcessor):
         self.hmm_model = hmm_model
 
 
+    def for_request(self, prefix_ids, prompt_ids=()):
+        """Share immutable lookahead tables; isolate forward/DFA request caches."""
+        import copy
+        result = copy.copy(self)
+        result.prefix_ids = list(prefix_ids)
+        result.prompt_ids = list(prompt_ids)
+        y = self.hmm_model.gamma.clone()
+        for token in prefix_ids:
+            y = y + self.hmm_model.beta[:, token]
+            y = matmul_loga_b(y[None, :], self.hmm_model.alpha_exp).squeeze(0)
+        key = tuple(prefix_ids)
+        result.A_cache = {key: y}
+        result.D_cache = {key: self.dfa_model.initial_state}
+        return result
+
     def __call__(self, input_ids, scores):
         """Apply the constraint to one decoding step and return log-probabilities (not raw logits).
 
