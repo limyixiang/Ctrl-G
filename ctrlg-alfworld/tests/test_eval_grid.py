@@ -102,6 +102,10 @@ source() {
   case "$1" in
     */setup_runtime.sh) return 0 ;;
     */start_vllm.sh)
+      # Bash before 4.4 treats empty argument arrays as unset under nounset.
+      if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+        set +u
+      fi
       HMM_PROMPT_ARGS=()
       SERVER_MANIFEST="$OUTPUT/server.json"
       printf '%s\n' "$SERVER_HMM" > "$OUTPUT/server_hmm"
@@ -134,7 +138,7 @@ def test_isolated_grid_tasks(launch, tmp_path):
     ]):
         result = launch(index)
         assert result.returncode == 0, result.stderr
-        out = tmp_path / "results/alfworld/grid_5000" / arm
+        out = tmp_path / "results/alfworld/grid_9b_5000" / arm
         args = (out / "args").read_text().splitlines()
         assert args[:2] == ["-u", "ctrlg-alfworld/scripts/run_eval.py"]
         opts = dict(zip(args[2::2], args[3::2], strict=True))
@@ -155,6 +159,13 @@ def test_isolated_grid_tasks(launch, tmp_path):
             assert opts.get(f"--{phase}_hmm_alpha") == ("0.5" if guided else None)
     assert len(urls) == 4
     assert launch(0).returncode != 0
+
+
+@pytest.mark.parametrize("size", ["4B", "2B"])
+def test_grid_directory_uses_model_size_and_array_id(launch, tmp_path, size):
+    result = launch(0, MODEL=f"Qwen/Qwen3.5-{size}", SLURM_ARRAY_JOB_ID="6123")
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / f"results/alfworld/grid_{size.lower()}_6123/k8/args").is_file()
 
 
 @pytest.mark.parametrize("subset,state,limit,count", [

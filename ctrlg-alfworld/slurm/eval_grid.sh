@@ -17,7 +17,10 @@
 # The default array includes k4 at index 1. Use --array=0,2-3 to skip it.
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$PWD}"
-RUN=${OUTPUT:-results/alfworld/grid_${SLURM_ARRAY_JOB_ID:?submit with sbatch}}
+MODEL=${MODEL:-Qwen/Qwen3.5-9B}
+MODEL_SIZE=${MODEL##*-}
+MODEL_SIZE=$(printf '%s' "$MODEL_SIZE" | tr '[:upper:]' '[:lower:]')
+RUN=${OUTPUT:-results/alfworld/grid_${MODEL_SIZE}_${SLURM_ARRAY_JOB_ID:?submit with sbatch}}
 SEED=${SEED:-42}
 HMM_CONTEXT_STEPS=8
 HMM=""
@@ -36,7 +39,7 @@ PORT=$((12000 + 4 * (SLURM_ARRAY_JOB_ID % 1000) + SLURM_ARRAY_TASK_ID))
 OUTPUT="$RUN/$ARM"
 mkdir -p logs "$RUN"
 mkdir "$OUTPUT"
-echo "Running $CONDITION on ${MODEL:-Qwen/Qwen3.5-9B} in $OUTPUT"
+echo "Running $CONDITION on $MODEL in $OUTPUT"
 builtin source ctrlg-alfworld/slurm/alfworld_eval.sh "$CONDITION" "${EPISODES:-}" "${MAX_STEPS:-50}"
 # EPISODES=0 is a server startup and client validation smoke test.
 if [[ "$EPISODES" == 0 ]]; then exit 0; fi
@@ -46,7 +49,7 @@ python ctrlg-alfworld/scripts/check_grid_arm.py "$OUTPUT" "$CONDITION" "$EPISODE
 # From the repository root, run mkdir -p logs before submitting.
 # Both HMM contexts share the prompt-only and hard-masking-only controls.
 # Outputs are written under $OUTPUT/{k8,k4,prompt_only,mask_only}/.
-# Choose a fresh OUTPUT for each run or omit it for results/alfworld/grid_ARRAYID.
+# Choose a fresh OUTPUT for each run or omit it for results/alfworld/grid_<size>_<array_id>, e.g. grid_9b_5000.
 # Only prepend ALLOW_SKILLS_MISMATCH=1 when deliberately evaluating with different skills.
 #
 # Full grid (0 = k8, 1 = k4, 2 = prompt only, 3 = hard masking)

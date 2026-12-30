@@ -1,0 +1,189 @@
+{
+  "source": "grid_9b_1486424",
+  "model": "Qwen/Qwen3.5-9B",
+  "prompt_format": "canonical_action_observation_v2",
+  "skills_sha256": "83d19521496ba8f63b07bd2033b151104c910ec922acac2ce504fa3c20b38d5d",
+  "hmm_sha256": "241ebfe29f58ac83288372ba90227ec77daa4df33a06929b50341b50d0c24a32",
+  "games": [
+    {
+      "episode": 1,
+      "gamefile": "look_at_obj_in_light-Bowl-None-DeskLamp-308/trial_T20190907_133919_856963/game.tw-pddl",
+      "task": "look at bowl under the desklamp.",
+      "initial_observation": "You are in the middle of a room. Looking quickly around you, you see a bed 1, a desk 2, a desk 1, a drawer 6, a drawer 5, a drawer 4, a drawer 3, a drawer 2, a drawer 1, a garbagecan 1, a laundryhamper 1, a safe 1, a shelf 6, a shelf 5, a shelf 4, a shelf 3, a shelf 2, and a shelf 1.",
+      "prompt_tokens": 6943,
+      "k8": {
+        "thought_sha256": "c820e578f40e408631fe24871b14ac5e94a0aafd582d6e6f6813756599831a0f",
+        "action": "look"
+      },
+      "mask_only": {
+        "thought_sha256": "f7279bafaede7ba79936dc92fd969eb638cc63462b75bf88fd5cbf9f3df7e95f",
+        "action": "look"
+      }
+    },
+    {
+      "episode": 2,
+      "gamefile": "pick_two_obj_and_place-SoapBar-None-GarbageCan-424/trial_T20190909_064221_368939/game.tw-pddl",
+      "task": "put two soapbar in garbagecan.",
+      "initial_observation": "You are in the middle of a room. Looking quickly around you, you see a cabinet 4, a cabinet 3, a cabinet 2, a cabinet 1, a countertop 1, a garbagecan 1, a handtowelholder 2, a handtowelholder 1, a sinkbasin 2, a sinkbasin 1, a toilet 1, a toiletpaperhanger 1, and a towelholder 1.",
+      "prompt_tokens": 6931,
+      "k8": {
+        "thought_sha256": "e6277e3f5ecdf897e9c447c1302382055d378d312cb01a0d6ec106de37432454",
+        "action": "go to cabinet 1"
+      },
+      "mask_only": {
+        "thought_sha256": "3ec87577a60defa8894cdfb470727b7f5f6e34be2c8e7208dfedf89207c7c708",
+        "action": "look"
+      }
+    },
+    {
+      "episode": 3,
+      "gamefile": "pick_cool_then_place_in_recep-Tomato-None-Microwave-10/trial_T20190909_102710_795182/game.tw-pddl",
+      "task": "put a cool tomato in microwave.",
+      "initial_observation": "You are in the middle of a room. Looking quickly around you, you see a cabinet 6, a cabinet 5, a cabinet 4, a cabinet 3, a cabinet 2, a cabinet 1, a coffeemachine 1, a countertop 3, a countertop 2, a countertop 1, a drawer 3, a drawer 2, a drawer 1, a fridge 1, a garbagecan 1, a microwave 1, a shelf 3, a shelf 2, a shelf 1, a sinkbasin 1, a stoveburner 4, a stoveburner 3, a stoveburner 2, a stoveburner 1, and a toaster 1.",
+      "prompt_tokens": 6989,
+      "k8": {
+        "thought_sha256": "b9ec78ee9bd8c6e842eac99431dc5c79e866ff33f769259adf7ed4bf3264fa09",
+        "action": "look"
+      },
+      "mask_only": {
+        "thought_sha256": "b9ec78ee9bd8c6e842eac99431dc5c79e866ff33f769259adf7ed4bf3264fa09",
+        "action": "look"
+      }
+    },
+    {
+      "episode": 4,
+      "gamefile": "pick_clean_then_place_in_recep-Plate-None-CounterTop-10/trial_T20190908_213420_728917/game.tw-pddl",
+      "task": "put a clean plate in countertop.",
+      "initial_observation": "You are in the middle of a room. Looking quickly around you, you see a cabinet 6, a cabinet 5, a cabinet 4, a cabinet 3, a cabinet 2, a cabinet 1, a coffeemachine 1, a countertop 3, a countertop 2, a countertop 1, a drawer 3, a drawer 2, a drawer 1, a fridge 1, a garbagecan 1, a microwave 1, a shelf 3, a shelf 2, a shelf 1, a sinkbasin 1, a stoveburner 4, a stoveburner 3, a stoveburner 2, a stoveburner 1, and a toaster 1.",
+      "prompt_tokens": 6990,
+      "k8": {
+        "thought_sha256": "88285e9b71f89487860393a781523a63a38b225aa6973a5d60b954b517bfcc5b",
+        "action": "go to countertop 1"
+      },
+      "mask_only": {
+        "thought_sha256": "88285e9b71f89487860393a781523a63a38b225aa6973a5d60b954b517bfcc5b",
+        "action": "go to countertop 1"
+      }
+    },
+    {
+      "episode": 8,
+      "gamefile": "pick_clean_then_place_in_recep-Plate-None-CounterTop-10/trial_T20190908_213356_017769/game.tw-pddl",
+      "task": "put a clean plate in countertop.",
+      "initial_observation": "You are in the middle of a room. Looking quickly around you, you see a cabinet 6, a cabinet 5, a cabinet 4, a cabinet 3, a cabinet 2, a cabinet 1, a coffeemachine 1, a countertop 3, a countertop 2, a countertop 1, a drawer 3, a drawer 2, a drawer 1, a fridge 1, a garbagecan 1, a microwave 1, a shelf 3, a shelf 2, a shelf 1, a sinkbasin 1, a stoveburner 4, a stoveburner 3, a stoveburner 2, a stoveburner 1, and a toaster 1.",
+      "prompt_tokens": 6990,
+      "k8": {
+        "thought_sha256": "88285e9b71f89487860393a781523a63a38b225aa6973a5d60b954b517bfcc5b",
+        "action": "go to countertop 1"
+      },
+      "mask_only": {
+        "thought_sha256": "88285e9b71f89487860393a781523a63a38b225aa6973a5d60b954b517bfcc5b",
+        "action": "go to countertop 1"
+      }
+    },
+    {
+      "episode": 12,
+      "gamefile": "pick_and_place_simple-Vase-None-Safe-219/trial_T20190908_205204_244321/game.tw-pddl",
+      "task": "put a vase in safe.",
+      "initial_observation": "You are in the middle of a room. Looking quickly around you, you see a armchair 1, a cabinet 4, a cabinet 3, a cabinet 2, a cabinet 1, a drawer 5, a drawer 4, a drawer 3, a drawer 2, a drawer 1, a dresser 1, a garbagecan 1, a safe 1, a shelf 12, a shelf 11, a shelf 10, a shelf 9, a shelf 8, a shelf 7, a shelf 6, a shelf 5, a shelf 4, a shelf 3, a shelf 2, a shelf 1, a sidetable 1, and a sofa 1.",
+      "prompt_tokens": 6988,
+      "k8": {
+        "thought_sha256": "567eb902be2daa02398e1182ef5f4d0fb8577db9e3a2d75444c5e08fd227f0f4",
+        "action": "go to cabinet 1"
+      },
+      "mask_only": {
+        "thought_sha256": "ece1cd4464c3c37244448895a0f5d444178ebbef0b46aa867cfd0e45be4cfc00",
+        "action": "look"
+      }
+    },
+    {
+      "episode": 38,
+      "gamefile": "pick_clean_then_place_in_recep-Knife-None-CounterTop-10/trial_T20190909_110531_148235/game.tw-pddl",
+      "task": "put a clean knife in countertop.",
+      "initial_observation": "You are in the middle of a room. Looking quickly around you, you see a cabinet 6, a cabinet 5, a cabinet 4, a cabinet 3, a cabinet 2, a cabinet 1, a coffeemachine 1, a countertop 3, a countertop 2, a countertop 1, a drawer 3, a drawer 2, a drawer 1, a fridge 1, a garbagecan 1, a microwave 1, a shelf 3, a shelf 2, a shelf 1, a sinkbasin 1, a stoveburner 4, a stoveburner 3, a stoveburner 2, a stoveburner 1, and a toaster 1.",
+      "prompt_tokens": 6990,
+      "k8": {
+        "thought_sha256": "06268eabd48498f47e4ac910a19821ab4a186b8db70a4b14b07197294f59d87b",
+        "action": "go to drawer 1"
+      },
+      "mask_only": {
+        "thought_sha256": "5d70c94eeb6f5860c9d36219578071f19d25adcd37d6d14966b701517599758d",
+        "action": "go to countertop 1"
+      }
+    },
+    {
+      "episode": 44,
+      "gamefile": "pick_two_obj_and_place-PepperShaker-None-Drawer-10/trial_T20190908_010306_215435/game.tw-pddl",
+      "task": "put two peppershaker in drawer.",
+      "initial_observation": "You are in the middle of a room. Looking quickly around you, you see a cabinet 6, a cabinet 5, a cabinet 4, a cabinet 3, a cabinet 2, a cabinet 1, a coffeemachine 1, a countertop 3, a countertop 2, a countertop 1, a drawer 3, a drawer 2, a drawer 1, a fridge 1, a garbagecan 1, a microwave 1, a shelf 3, a shelf 2, a shelf 1, a sinkbasin 1, a stoveburner 4, a stoveburner 3, a stoveburner 2, a stoveburner 1, and a toaster 1.",
+      "prompt_tokens": 6990,
+      "k8": {
+        "thought_sha256": "dff85f566ad2ced35851208d77c3ca6c5266ad31d13e0e88fe36c686297b2687",
+        "action": "go to countertop 1"
+      },
+      "mask_only": {
+        "thought_sha256": "5338fc82b0dec755d0c8316557d99a069a62da3c0325b00526bfcd95771ace23",
+        "action": "go to drawer 1"
+      }
+    },
+    {
+      "episode": 56,
+      "gamefile": "pick_two_obj_and_place-Pillow-None-Sofa-219/trial_T20190907_163408_914117/game.tw-pddl",
+      "task": "put two pillow in sofa.",
+      "initial_observation": "You are in the middle of a room. Looking quickly around you, you see a armchair 1, a cabinet 4, a cabinet 3, a cabinet 2, a cabinet 1, a drawer 5, a drawer 4, a drawer 3, a drawer 2, a drawer 1, a dresser 1, a garbagecan 1, a safe 1, a shelf 12, a shelf 11, a shelf 10, a shelf 9, a shelf 8, a shelf 7, a shelf 6, a shelf 5, a shelf 4, a shelf 3, a shelf 2, a shelf 1, a sidetable 1, and a sofa 1.",
+      "prompt_tokens": 6988,
+      "k8": {
+        "thought_sha256": "12a70153f14d4aa2697cff2a9e66f40c14a0a71e21a799e0cf8018792a0d0b15",
+        "action": "go to armchair 12"
+      },
+      "mask_only": {
+        "thought_sha256": "12a70153f14d4aa2697cff2a9e66f40c14a0a71e21a799e0cf8018792a0d0b15",
+        "action": "go to armchair 10"
+      }
+    },
+    {
+      "episode": 71,
+      "gamefile": "pick_two_obj_and_place-Pillow-None-Sofa-219/trial_T20190907_163240_345855/game.tw-pddl",
+      "task": "find two pillow and put them in sofa.",
+      "initial_observation": "You are in the middle of a room. Looking quickly around you, you see a armchair 1, a cabinet 4, a cabinet 3, a cabinet 2, a cabinet 1, a drawer 5, a drawer 4, a drawer 3, a drawer 2, a drawer 1, a dresser 1, a garbagecan 1, a safe 1, a shelf 12, a shelf 11, a shelf 10, a shelf 9, a shelf 8, a shelf 7, a shelf 6, a shelf 5, a shelf 4, a shelf 3, a shelf 2, a shelf 1, a sidetable 1, and a sofa 1.",
+      "prompt_tokens": 6991,
+      "k8": {
+        "thought_sha256": "210c9f0f64eb0647f9a29232c7c5ed0b18a8f77c52cf0e9e1c97ffc46072cbe7",
+        "action": "look"
+      },
+      "mask_only": {
+        "thought_sha256": "32d03188808318c1842be79488cee5cac9a23a82283986ef862d909c002fa0d4",
+        "action": "go to cabinet 1"
+      }
+    },
+    {
+      "episode": 82,
+      "gamefile": "pick_and_place_simple-Watch-None-Safe-219/trial_T20190907_074643_810052/game.tw-pddl",
+      "task": "put some watch on safe.",
+      "initial_observation": "You are in the middle of a room. Looking quickly around you, you see a armchair 1, a cabinet 4, a cabinet 3, a cabinet 2, a cabinet 1, a drawer 5, a drawer 4, a drawer 3, a drawer 2, a drawer 1, a dresser 1, a garbagecan 1, a safe 1, a shelf 12, a shelf 11, a shelf 10, a shelf 9, a shelf 8, a shelf 7, a shelf 6, a shelf 5, a shelf 4, a shelf 3, a shelf 2, a shelf 1, a sidetable 1, and a sofa 1.",
+      "prompt_tokens": 6988,
+      "k8": {
+        "thought_sha256": "006940638efa3baf85987b472ef5e2a966f0da77461e2bfde42e1e82a8ff9bac",
+        "action": "go to cabinet 4"
+      },
+      "mask_only": {
+        "thought_sha256": "9bf88cfaa060fee7b6233dbddad1b8f437128cb27e661a35133e796c88288d6e",
+        "action": "go to dresser 1"
+      }
+    },
+    {
+      "episode": 132,
+      "gamefile": "pick_clean_then_place_in_recep-Knife-None-CounterTop-10/trial_T20190909_110445_675754/game.tw-pddl",
+      "task": "put a clean knife in countertop.",
+      "initial_observation": "You are in the middle of a room. Looking quickly around you, you see a cabinet 6, a cabinet 5, a cabinet 4, a cabinet 3, a cabinet 2, a cabinet 1, a coffeemachine 1, a countertop 3, a countertop 2, a countertop 1, a drawer 3, a drawer 2, a drawer 1, a fridge 1, a garbagecan 1, a microwave 1, a shelf 3, a shelf 2, a shelf 1, a sinkbasin 1, a stoveburner 4, a stoveburner 3, a stoveburner 2, a stoveburner 1, and a toaster 1.",
+      "prompt_tokens": 6990,
+      "k8": {
+        "thought_sha256": "06268eabd48498f47e4ac910a19821ab4a186b8db70a4b14b07197294f59d87b",
+        "action": "go to drawer 1"
+      },
+      "mask_only": {
+        "thought_sha256": "5d70c94eeb6f5860c9d36219578071f19d25adcd37d6d14966b701517599758d",
+        "action": "go to countertop 1"
+      }
+    }
+  ]
+}
